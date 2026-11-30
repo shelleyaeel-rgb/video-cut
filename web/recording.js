@@ -5,8 +5,8 @@
   let capabilities = null, sources = [], current = {state:'idle',busy:false};
   let selected = null, checked = new Set(), projectJob = null, pending = false;
   let projectVersion = 0, previewVersion = 0, wasBusy = false;
-  let resultMedia = '';
-  const states = {idle:'等待录制',starting:'正在准备',recording:'正在录制',stopping:'正在停止',finalizing:'保存与检查',processing:'正在自动成片',ready:'已保存',interrupted:'录制中断',failed:'启动失败',created:'准备中'};
+  let resultMedia = '', initialSources = true, loadingSources = false;
+  const states = {idle:'等待录制',waiting_window:'等待切回三角洲',starting:'正在准备',recording:'正在录制',stopping:'正在停止',finalizing:'保存与检查',processing:'正在自动成片',ready:'已保存',interrupted:'录制中断',failed:'启动失败',created:'准备中',cancelled:'已取消等待'};
   const detectionStates = {idle:'等待录制',warming:'识别准备中',running:'自动标记已开启',ready:'自动标记已就绪',complete:'标记已保存',incomplete:'有未完成识别区间',needs_rescan:'有待补查区间',degraded:'自动标记有缺口',failed:'自动标记不可用',disabled:'仅手动标记',stopped:'识别已结束'};
 
   function workspace(recording) {
@@ -20,14 +20,27 @@
   $('show-import').addEventListener('click', () => workspace(false));
   $('demo').addEventListener('click', () => workspace(false));
 
+  function captureSource() {
+    const index=$('capture-source').value;
+    return index==='' ? null : sources[Number(index)];
+  }
+
   function controls() {
     const busy = current.busy || !!projectJob || pending;
+    const waiting = current.state==='waiting_window';
+    const source = captureSource();
     recordingBusy = busy;
     setBusy(!!activeJob);
-    $('start-recording').disabled = busy || !!activeJob || !capabilities?.available || !$('capture-source').value;
-    $('stop-recording').disabled = pending || !current.busy || !['starting','recording'].includes(current.state);
+    $('start-recording').disabled = busy || !!activeJob || !capabilities?.available || !source;
+    $('stop-recording').disabled = pending || !current.busy || !['waiting_window','starting','recording'].includes(current.state);
+    $('stop-recording').textContent = waiting ? '取消等待' : '结束录制';
     $('mark-recording').disabled = current.state !== 'recording';
-    ['capture-source','capture-audio','capture-fps','capture-detect','capture-auto-montage','refresh-capture-sources'].forEach(id => $(id).disabled=busy || !!activeJob);
+    ['capture-source','capture-audio','capture-fps','capture-detect','capture-auto-montage'].forEach(id => $(id).disabled=busy || !!activeJob);
+    $('refresh-capture-sources').disabled = busy || !!activeJob || loadingSources;
+    const hint = $('fullscreen-hint');
+    hint.hidden = !waiting && (busy || source?.kind!=='game');
+    const instruction = waiting ? '请切回三角洲。游戏窗口回到前台后会自动开始录制。' : '点「开始录制」后切回三角洲，游戏窗口回到前台后才开始录制。';
+    if (!hint.hidden && hint.textContent!==instruction) hint.textContent=instruction;
     $('capture-montage-settings').hidden = !$('capture-auto-montage').checked;
     ['capture-music','pick-capture-music','capture-target','capture-color-filter','capture-effect-preset'].forEach(id => $(id).disabled=busy || !!activeJob || !$('capture-auto-montage').checked);
     const editable = selected?.state==='ready' && !busy && !activeJob;
@@ -61,15 +74,17 @@
   }
 
   async function refreshSources() {
-    const oldIndex=$('capture-source').value;
-    const previous=oldIndex===''?null:sources[Number(oldIndex)];
-    const response=await api('/api/recording/sources');
-    sources=response.sources || [];
-    $('capture-source').replaceChildren(new Option('请选择游戏窗口', ''));
-    sources.forEach((source,index)=>$('capture-source').add(new Option(`${source.kind==='monitor'?'显示器 · ':''}${source.name || source.title || source.id}`,String(index))));
-    const matching=previous?sources.findIndex(source=>source.kind===previous.kind && source.id===previous.id):-1;
-    $('capture-source').value=matching>=0?String(matching):'';
+    if (loadingSources) return;
+    initialSources=false; loadingSources=true;
     controls();
+    try {
+      const response=await api('/api/recording/sources'), previous=captureSource();
+      sources=response.sources || [];
+      $('capture-source').replaceChildren(new Option('请选择录制来源', ''));
+      sources.forEach((source,index)=>$('capture-source').add(new Option(`${source.kind==='monitor'?'显示器 · ':''}${source.name || source.title || source.id}`,String(index))));
+      const matching=previous?sources.findIndex(source=>source.kind===previous.kind && source.id===previous.id):-1;
+      $('capture-source').value=matching>=0?String(matching):'';
+    } finally { loadingSources=false; controls(); }
   }
 
   async function refreshSessions() {
@@ -233,9 +248,9 @@
   }));
   $('refresh-recordings').addEventListener('click',safe(refreshSessions));
   $('start-recording').addEventListener('click',safe(async()=>{
-    const index=$('capture-source').value;if(index==='' || !sources[Number(index)])throw new Error('请先选择录制窗口。');
+    const source=captureSource();if(!source)throw new Error('请先选择录制来源。');
     pending=true;controls();
-    try{await api('/api/recording/start',{source:sources[Number(index)],audio:$('capture-audio').value==='system',fps:Number($('capture-fps').value),detect:$('capture-detect').checked,encoder:'auto',auto_montage:capturePreset()});renderStatus(await api('/api/recording'));await refreshSessions();}
+    try{await api('/api/recording/start',{source,audio:$('capture-audio').value==='system',fps:Number($('capture-fps').value),detect:$('capture-detect').checked,encoder:'auto',auto_montage:capturePreset()});renderStatus(await api('/api/recording'));await refreshSessions();}
     finally{pending=false;controls();}
   }));
   $('stop-recording').addEventListener('click',safe(async()=>renderStatus(await api('/api/recording/stop',{}))));
@@ -270,7 +285,8 @@
     if(appClosing)return;
     try {
       const status=await api('/api/recording');renderStatus(status);
-      if(wasBusy && !status.busy){await refreshSessions();if(status.session_id)await loadProject(status.session_id);}
+      if (initialSources && capabilities?.available && !status.busy && !projectJob && !activeJob) void refreshSources().catch(showError);
+      if(wasBusy && !status.busy){await refreshSessions();if(status.session_id && status.state!=='cancelled')await loadProject(status.session_id);}
       wasBusy=status.busy;
       if(!status.busy && !projectJob && activeJob)workspace(false);
     } catch(error){$('recording-warning').hidden=false;$('recording-warning').textContent=`录制状态暂时无法读取：${error.message}。请保持程序运行后重试。`;}

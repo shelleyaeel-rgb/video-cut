@@ -14,8 +14,8 @@ from .paths import DATA_ROOT
 from .timeline import RecordingSource, file_signature, seconds_to_us
 
 
-_ACTIVE_STATES = ('created', 'starting', 'arming', 'recording', 'stopping', 'finalizing', 'recovering')
-_STATES = {*_ACTIVE_STATES, 'ready', 'interrupted', 'failed'}
+_ACTIVE_STATES = ('created', 'waiting_window', 'starting', 'arming', 'recording', 'stopping', 'finalizing', 'recovering')
+_STATES = {*_ACTIVE_STATES, 'ready', 'interrupted', 'failed', 'cancelled'}
 
 
 def _now():
@@ -277,9 +277,10 @@ class ProjectStore:
                               ','.join('?' for _ in _ACTIVE_STATES) + ')', _ACTIVE_STATES).fetchall()
             for row in rows:
                 details = json.loads(row['details_json'])
-                details.update(interrupted_from=row['state'], recovery_required=True)
+                waiting = row['state'] == 'waiting_window'
+                details.update(interrupted_from=row['state'], recovery_required=not waiting)
                 db.execute('UPDATE sessions SET state=?,updated_at=?,details_json=? WHERE id=?',
-                           ('interrupted', _now(), _json(details), row['id']))
+                           ('cancelled' if waiting else 'interrupted', _now(), _json(details), row['id']))
             return [self._snapshot(db, row['id']) for row in rows]
 
     def recover_pending(self):

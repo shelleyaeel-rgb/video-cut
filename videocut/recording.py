@@ -21,7 +21,8 @@ from .project_store import ProjectStore
 
 
 CAPTURE_STATES = {'starting', 'recording', 'stopping', 'finalizing'}
-BUSY_STATES = CAPTURE_STATES | {'processing'}
+BUSY_STATES = CAPTURE_STATES | {'waiting_window', 'processing'}
+DELTA_FULLSCREEN = {'kind': 'game', 'id': 'delta-force', 'name': '三角洲行动（独占全屏）'}
 
 
 def montage_options(value):
@@ -164,7 +165,7 @@ class RecordingManager:
 
     def sources(self):
         from .capture_backend import list_sources
-        return list_sources()
+        return [dict(DELTA_FULLSCREEN), *list_sources()]
 
     def _warn(self, message):
         with self.lock:
@@ -256,9 +257,16 @@ class RecordingManager:
         if options.get('fps', 60) not in (30, 60):
             raise ValueError('录制帧率仅支持 30 或 60。')
         source = options.get('source')
-        if not isinstance(source, dict) or source.get('kind') not in ('window', 'monitor') or not source.get('id'):
+        if not isinstance(source, dict) or not source.get('id'):
             raise ValueError('请先选择录制窗口。')
-        options = {**options, 'width': 1920, 'height': 1080, 'sample_fps': 15,
+        if source.get('kind') == 'game' and source['id'] == DELTA_FULLSCREEN['id']:
+            source = dict(DELTA_FULLSCREEN)
+            initial_state = 'waiting_window'
+        elif source.get('kind') in ('window', 'monitor'):
+            initial_state = 'starting'
+        else:
+            raise ValueError('请选择支持的录制来源。')
+        options = {**options, 'source': source, 'width': 1920, 'height': 1080, 'sample_fps': 15,
                    'auto_montage': montage_options(options.get('auto_montage', {}))}
         with self.lock:
             if self.closed:
@@ -275,11 +283,11 @@ class RecordingManager:
                 directory.mkdir(parents=True, exist_ok=False)
                 source_path = directory / 'source.mkv'
                 self.store.create_session(options, source_path, session_id=ident)
-                self.store.update_session(ident, state='starting')
+                self.store.update_session(ident, state=initial_state)
             except Exception:
                 self.lease.release()
                 raise
-            self.current, self.state = ident, 'starting'
+            self.current, self.state = ident, initial_state
             self.stats, self.warnings, self.error = {}, [], None
             self.montage_status = None
             self.gap_keys.clear()
@@ -289,7 +297,21 @@ class RecordingManager:
             self.finished.clear()
             self.worker = threading.Thread(target=self._run, args=(options, source_path), daemon=True, name='recording-session')
             self.worker.start()
-        return {'session_id': ident, 'state': 'starting'}
+        return {'session_id': ident, 'state': initial_state}
+
+    def _wait_for_game(self):
+        from .game_window import foreground_delta_window
+        while not self.stop_requested.is_set():
+            source = foreground_delta_window()
+            if source:
+                with self.lock:
+                    if self.stop_requested.is_set():
+                        break
+                    self.store.update_session(self.current, state='starting', capture_source=source)
+                    self.state = 'starting'
+                    return source
+            self.stop_requested.wait(.25)
+        return None
 
     def _run(self, options, source_path):
         terminal_state = 'failed'
@@ -305,6 +327,13 @@ class RecordingManager:
             return dispatch
 
         try:
+            if options['source']['kind'] == 'game':
+                source = self._wait_for_game()
+                if source is None:
+                    terminal_state = 'cancelled'
+                    self.store.update_session(session_id, state=terminal_state)
+                    return
+                options = {**options, 'source': source}
             if self.backend_factory is None:
                 from .capture_backend import CaptureBackend
                 factory = CaptureBackend
@@ -386,6 +415,7 @@ class RecordingManager:
         finally:
             if self.hotkey:
                 self.hotkey.close()
+                self.hotkey = None
             if self.backend:
                 try:
                     self.backend.stop(timeout=10)
@@ -476,7 +506,7 @@ class RecordingManager:
 
     def stop(self):
         with self.lock:
-            if self.state in CAPTURE_STATES:
+            if self.state in CAPTURE_STATES or self.state == 'waiting_window':
                 self.stop_requested.set()
                 if self.state == 'recording':
                     self.state = 'stopping'

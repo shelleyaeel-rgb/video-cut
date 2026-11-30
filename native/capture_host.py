@@ -353,7 +353,10 @@ class Host:
     def _setup_sources(self, options):
         source = options["source"]
         if source["kind"] == "window":
-            settings = {"window": source["id"], "method": 2, "priority": 0,
+            # WINDOW_PRIORITY_EXE rejects a different executable even if it
+            # shares UnrealWindow or the game title when Delta loses focus.
+            delta_window = source["id"].casefold().endswith(":unrealwindow:deltaforceclient-win64-shipping.exe")
+            settings = {"window": source["id"], "method": 2, "priority": 2 if delta_window else 0,
                         "cursor": False, "client_area": True, "force_sdr": True}
             video = self.source("window_capture", "Game window", settings)
         else:
@@ -393,7 +396,9 @@ class Host:
             time.sleep(0.05)
         if options.get("audio", True) and self.audio_state != "capturing":
             raise RuntimeError("The selected WASAPI audio device did not initialize; choose an available output device")
-        raise RuntimeError("Capture target did not produce a frame; keep the selected window visible and unminimized")
+        if source["kind"] == "window":
+            raise RuntimeError("Windows 窗口捕获未收到画面。请让所选游戏窗口保持在前台后重试。")
+        raise RuntimeError("所选显示器没有返回画面，请检查显示器后重试。")
 
     def pump_messages(self):
         while not self.ui_tasks.empty():

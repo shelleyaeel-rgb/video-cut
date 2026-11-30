@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from videocut.project_store import ProjectStore
-from videocut.recording import RecordingManager
+from videocut.recording import DELTA_FULLSCREEN, RecordingManager
 
 
 METADATA = {'duration': 12., 'width': 1920, 'height': 1080,
@@ -37,6 +37,7 @@ class FakeBackend:
         self.path = None
 
     def start(self, options, output_path, *, on_sample, on_status):
+        self.options = options
         self.path = Path(output_path)
         self.path.write_bytes(b'capture-cluster-fixture')
         self.on_sample, self.on_status = on_sample, on_status
@@ -134,6 +135,57 @@ class RecordingLifecycleTests(unittest.TestCase):
         self.assertEqual(marker['time_us'], 3_125_000)
         self.assertEqual([item['time'] for item in session['markers']], [3.125, 4.25])
         self.assertEqual(session['source']['metadata']['audio_tracks'], METADATA['audio_tracks'])
+
+    def test_fullscreen_source_survives_empty_enumeration_and_waits_for_game(self):
+        manager, backend = self.manager()
+        game = {'kind': 'window', 'id': 'game:UnrealWindow:game.exe', 'name': 'Fixture'}
+        with patch('videocut.capture_backend.list_sources', return_value=[]):
+            self.assertEqual(manager.sources(), [DELTA_FULLSCREEN])
+        seen, restored = threading.Event(), threading.Event()
+        def foreground():
+            seen.set()
+            return game if restored.is_set() else None
+        with patch('videocut.game_window.foreground_delta_window', side_effect=foreground):
+            start = manager.start({**OPTIONS, 'source': DELTA_FULLSCREEN})
+            self.assertTrue(seen.wait(2))
+            self.assertEqual(start['state'], 'waiting_window')
+            self.assertTrue(manager.busy)
+            self.assertEqual(manager.status()['elapsed_seconds'], 0.)
+            self.assertIsNone(manager.detector)
+            self.assertIsNone(manager.backend)
+            with self.assertRaises(ValueError):
+                manager.start(OPTIONS)
+            restored.set()
+            self.wait_state(manager, 'recording')
+            self.assertEqual(backend.options['source'], game)
+            manager.stop()
+            self.assertTrue(manager.finished.wait(3))
+        project = self.store.get_session(start['session_id'])
+        self.assertEqual(project['options']['source'], DELTA_FULLSCREEN)
+        self.assertEqual(project['capture_source'], game)
+        self.assertEqual(project['state'], 'ready')
+
+    def test_cancel_while_game_is_minimized_starts_no_capture_or_export(self):
+        manager, backend = self.manager()
+        with patch('videocut.game_window.foreground_delta_window', return_value=None), patch('videocut.pipeline.generate') as render:
+            start = manager.start({**OPTIONS, 'source': DELTA_FULLSCREEN, 'auto_montage': {}})
+            manager.stop()
+            self.assertTrue(manager.finished.wait(2))
+            self.assertFalse(backend.started.is_set())
+            render.assert_not_called()
+        project = self.store.get_session(start['session_id'])
+        self.assertEqual(project['state'], 'cancelled')
+        self.assertFalse(Path(project['source_path']).exists())
+        self.assertFalse(manager.busy)
+
+    def test_restart_cancels_wait_without_offering_media_recovery(self):
+        source = self.root / 'never-started.mkv'
+        session = self.store.create_session({'source': DELTA_FULLSCREEN}, source)
+        self.store.update_session(session['id'], 'waiting_window')
+        self.manager()
+        project = self.store.get_session(session['id'])
+        self.assertEqual(project['state'], 'cancelled')
+        self.assertFalse(project['recovery_required'])
 
     def test_detector_start_failure_keeps_capture_and_manual_markers_working(self):
         manager, backend = self.manager(detector_factory=FailingDetector)

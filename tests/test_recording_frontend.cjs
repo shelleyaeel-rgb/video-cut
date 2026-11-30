@@ -99,6 +99,71 @@ test('reload reads server recording status and restores the active controls with
   assert.equal(p.node('generate').disabled,true);
   assert.equal(Number(p.node('recording-marker-count').textContent),7);
   assert.equal(p.requests.filter(item=>item.route==='/api/recording/start').length,0);
+  assert.equal(p.requests.filter(item=>item.route==='/api/recording/sources').length,0);
+});
+
+const fullscreenGame = {kind:'game',id:'delta-force',name:'三角洲行动（独占全屏）'};
+const mainDisplay = {kind:'monitor',id:'main',name:'Primary'};
+
+test('idle source list keeps the explicit fullscreen choice available when the game window disappears',async()=>{
+  const status={state:'idle',busy:false};
+  const window={kind:'window',id:'visible-game',name:'三角洲行动'};
+  let sources=[fullscreenGame,window,mainDisplay];
+  const p=page({status,onRequest:(route)=>{
+    if(route==='/api/recording/sources')return {sources};
+    if(route==='/api/recording/start'){
+      Object.assign(status,{state:'waiting_window',busy:true,session_id:'armed'});
+      return status;
+    }
+  }});
+  await settle();
+  assert.equal(p.node('capture-source').children[1].textContent,fullscreenGame.name);
+  assert.equal(p.node('start-recording').disabled,true);
+  p.node('capture-source').value='0';
+  await p.node('capture-source').handlers.change();
+  assert.equal(p.node('fullscreen-hint').hidden,false);
+  sources=[mainDisplay,fullscreenGame];
+  await p.click('refresh-capture-sources');
+  assert.equal(p.node('capture-source').value,'1');
+  await p.click('start-recording');
+  assert.deepEqual(p.requests.find(item=>item.route==='/api/recording/start').body.source,fullscreenGame);
+  assert.equal(p.node('recording-state').textContent,'等待切回三角洲');
+  assert.equal(p.node('mark-recording').disabled,true);
+  assert.equal(p.node('stop-recording').textContent,'取消等待');
+  assert.equal(p.node('start-recording').disabled,true);
+  Object.assign(status,{state:'recording',elapsed_seconds:1});await p.tick();
+  assert.equal(p.node('stop-recording').textContent,'结束录制');
+  assert.equal(p.node('mark-recording').disabled,false);
+  assert.equal(p.node('fullscreen-hint').hidden,true);
+});
+
+test('reopening a waiting recording allows cancellation without selecting or opening an empty project',async()=>{
+  const status={state:'waiting_window',busy:true,session_id:'armed'};
+  const p=page({status,onRequest:(route)=>{
+    if(route==='/api/recording/stop'){Object.assign(status,{state:'cancelled',busy:false});return status;}
+  }});await settle();
+  assert.equal(p.node('stop-recording').disabled,false);
+  assert.equal(p.node('fullscreen-hint').hidden,false);
+  assert.match(p.node('fullscreen-hint').textContent,/切回三角洲/);
+  assert.equal(p.requests.some(item=>item.route==='/api/recording/sources'),false);
+  await p.click('stop-recording');await p.tick();
+  assert.equal(p.node('stop-recording').disabled,true);
+  assert.equal(p.node('recording-state').textContent,'已取消等待');
+  assert.equal(p.requests.some(item=>item.route==='/api/recording/project?id=armed'),false);
+  assert.equal(p.requests.some(item=>item.route==='/api/recording/start'),false);
+});
+
+test('a game capture failure shows the server reason without selecting the display',async()=>{
+  const status={state:'waiting_window',busy:true,session_id:'armed'};
+  const p=page({status,sessions:[project('armed',{state:'failed'})],
+    onRequest:route=>route==='/api/recording/sources' ? {sources:[fullscreenGame,mainDisplay]} : undefined});
+  await settle();
+  const reason='游戏窗口恢复了，但未收到游戏画面。';
+  Object.assign(status,{state:'failed',busy:false,error:reason});await p.tick();
+  assert.equal(p.node('recording-warning').hidden,false);
+  assert.ok(p.node('recording-warning').textContent.includes(reason));
+  assert.equal(p.node('capture-source').value,'');
+  assert.equal(p.requests.some(item=>item.route==='/api/recording/start'),false);
 });
 
 test('server selection, padding and original source survive refresh and reopening the project',async()=>{

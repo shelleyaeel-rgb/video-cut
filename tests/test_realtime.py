@@ -8,7 +8,7 @@ import numpy as np
 
 from videocut.autodetect import Cue, candidates_from_ocr
 from videocut.realtime import (Detector, MarkerTracker, RealtimeCore,
-                               gate_score, prepare_sample, roi_for_size)
+                               gate_score, prepare_sample, rescan_file, roi_for_size)
 
 
 def cue(name='甲', confidence=.95, kind='kill'):
@@ -92,6 +92,22 @@ class MarkerTests(unittest.TestCase):
         tracker.blank(2.8)
         tracker.observe(3, [cue()])
         self.assertEqual(len(tracker.markers), 2)
+
+    def test_long_gap_in_readable_text_preserves_two_fights_on_bright_background(self):
+        tracker = MarkerTracker(lambda *args: None)
+        for index in range(181):
+            readings = [cue('')] if index in (15, 19, 165, 169) else []
+            tracker.observe(index/15, readings)
+        tracker.finish()
+        self.assertEqual([(m['time'], m['state'], m['samples']) for m in tracker.markers.values()],
+                         [(1., 'confirmed', 2), (11., 'confirmed', 2)])
+
+    def test_continuously_readable_static_text_stays_one_rejected_marker(self):
+        tracker = MarkerTracker(lambda *args: None)
+        for index in range(50):
+            tracker.observe(index/5, [cue('')])
+        tracker.finish()
+        self.assertEqual([m['state'] for m in tracker.markers.values()], ['rejected'])
 
     def test_refresh_requires_consistent_target_but_retains_strong_short_refresh(self):
         tracker = MarkerTracker(lambda *args: None)
@@ -189,6 +205,32 @@ class CoreTests(unittest.TestCase):
                 core.process(crop, index/15, meta)
         self.assertLessEqual(len(core.ring), 45)
         self.assertLessEqual(core.stats['ocr_calls'], 201)
+
+
+class RescanTests(unittest.TestCase):
+    def scan_timestamps(self, timestamps, duration):
+        frame = np.zeros((720, 1280, 3), np.uint8)
+        with patch('videocut.realtime.cv2.VideoCapture') as factory, \
+                patch('videocut.realtime.gate_score', return_value=0):
+            capture = factory.return_value
+            capture.read.side_effect = [(True, frame)] * len(timestamps) + [(False, None)]
+            capture.get.side_effect = [t * 1000 for t in timestamps]
+            report = rescan_file('fixture.mkv', [(0., duration)], duration=duration)
+            capture.release.assert_called_once()
+        return report
+
+    def test_missing_video_and_early_end_are_incomplete(self):
+        for timestamps, expected in (([], [(0., 1.)]),
+                                     ([0., .2], [(.2, 1.)]),
+                                     ([.5, .7, .9], [(0., .5)])):
+            with self.subTest(timestamps=timestamps):
+                report = self.scan_timestamps(timestamps, 1.)
+                self.assertEqual(report['state'], 'incomplete')
+                self.assertEqual([(gap['start'], gap['end']) for gap in report['gaps']], expected)
+
+    def test_full_range_allows_last_frame_duration_without_requiring_padding_after_eof(self):
+        report = self.scan_timestamps([index/10 for index in range(10)], 1.)
+        self.assertEqual((report['state'], report['gaps']), ('complete', []))
 
 
 class ServiceTests(unittest.TestCase):

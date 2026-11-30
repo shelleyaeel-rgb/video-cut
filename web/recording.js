@@ -6,6 +6,8 @@
   let selected = null, checked = new Set(), projectJob = null, pending = false;
   let projectVersion = 0, previewVersion = 0, wasBusy = false;
   let resultMedia = '', initialSources = true, loadingSources = false;
+  let review = null;
+  const reviewSeconds = 30;
   const states = {idle:'等待录制',waiting_window:'等待切回三角洲',starting:'正在准备',recording:'正在录制',stopping:'正在停止',finalizing:'保存与检查',processing:'正在自动成片',ready:'已保存',interrupted:'录制中断',failed:'启动失败',created:'准备中',cancelled:'已取消等待'};
   const detectionStates = {idle:'等待录制',warming:'识别准备中',running:'自动标记已开启',ready:'自动标记已就绪',complete:'标记已保存',incomplete:'有未完成识别区间',needs_rescan:'有待补查区间',degraded:'自动标记有缺口',failed:'自动标记不可用',disabled:'仅手动标记',stopped:'识别已结束'};
 
@@ -14,7 +16,7 @@
     $('import-workspace').hidden = recording;
     $('show-recording').className = recording ? 'primary' : 'secondary';
     $('show-import').className = recording ? 'secondary' : 'primary';
-    if (!recording) $('auto-montage-video').pause();
+    if (!recording) { $('auto-montage-video').pause(); $('project-preview').pause(); }
   }
   $('show-recording').addEventListener('click', () => workspace(true));
   $('show-import').addEventListener('click', () => workspace(false));
@@ -44,7 +46,11 @@
     $('capture-montage-settings').hidden = !$('capture-auto-montage').checked;
     ['capture-music','pick-capture-music','capture-target','capture-color-filter','capture-effect-preset'].forEach(id => $(id).disabled=busy || !!activeJob || !$('capture-auto-montage').checked);
     const editable = selected?.state==='ready' && !busy && !activeJob;
-    ['save-project-selection','add-project-marker','export-collection','prepare-montage','rescan-recording','project-pre','project-post','project-marker-time'].forEach(id=>$(id).disabled=!editable);
+    ['save-project-selection','add-project-marker','export-collection','prepare-montage','rescan-recording','project-pre','project-post','project-marker-time','review-position','review-from-time','missed-event-type'].forEach(id=>$(id).disabled=!editable);
+    $('review-prev').disabled=!editable || !review || review.start<=0;
+    $('review-next').disabled=!editable || !review || review.end>=selected?.source?.metadata?.duration;
+    const video=$('project-preview');
+    $('mark-missed-frame').disabled=!editable || !review || !(video.readyState>=2) || video.seeking || !$('missed-event-type').value;
     $('recover-recording').disabled=busy || !!activeJob;
     document.querySelectorAll('.project-marker input,.project-marker button').forEach(node=>node.disabled=!editable);
   }
@@ -152,14 +158,20 @@
     $('auto-montage-output').hidden=!montage.output;
   }
 
-  async function loadProject(id) {
+  async function loadProject(id, keepReview=false) {
     const version=++projectVersion;
     const project=await api(`/api/recording/project?id=${encodeURIComponent(id)}`);
     if(version!==projectVersion)return;
     selected=project;checked=new Set(project.selection || []);previewVersion++;
-    $('project-preview').pause();$('project-preview').hidden=true;
+    if(!keepReview || review?.sessionId!==id){
+      review=null;
+      $('project-preview').pause();$('project-preview').hidden=true;
+      $('review-feedback').hidden=true;$('missed-event-type').value='';
+      $('missed-feedback-status').textContent='';
+      setReviewTime(0);
+      $('project-preview-label').textContent='可从整局原片的任意位置回看，每次载入最多 30 秒。';
+    }
     $('collection-video').pause();$('collection-result').hidden=true;
-    $('project-preview-label').textContent='点击事件预览前后片段；可补充标记或排除误检。';
     renderProject();
   }
 
@@ -170,16 +182,26 @@
     $('project-state').textContent=states[selected.state] || selected.state;
     $('project-source').textContent=selected.source?.path || selected.source_path || '';
     const duration=selected.source?.metadata?.duration;
+    $('review-position').max=$('project-marker-time').max=Math.max(0,(duration || 0)-.001);
     $('project-summary').textContent=`${duration ? `原片 ${clock(duration)} · `:''}${selected.markers.length} 处标记 · 已选 ${checked.size} 处${selected.coverage?.length ? `\n有 ${selected.coverage.length} 处检测缺口记录，可补查整段提示区。`:''}`;
     if(selected.rescan_summary?.selection_required)$('project-summary').textContent+=`\n补查新增 ${selected.rescan_summary.new_unselected} 处未勾选标记，请核对后选择。`;
+    const feedback=selected.rescan_summary?.feedback;
+    if(feedback?.samples>0){
+      const types=Object.entries(feedback.by_type || {}).map(([type,result])=>`${typeLabels[type] || type} ${result.matched}/${result.samples}`);
+      $('project-summary').textContent+=`\n上次补查对照了 ${feedback.samples} 个人工样本，识别命中 ${feedback.matched} 个，仍漏 ${feedback.missed} 个。`;
+      if(types.length)$('project-summary').textContent+=`\n各类命中数 / 样本数 · ${types.join('，')}`;
+    }
+    const learned=selected.rescan_summary?.learned_terms;
+    if(learned?.length)$('project-summary').textContent+=`\n此次补查可用于后续录像的击败奖励词 · ${learned.join('、')}`;
     if(selected.warnings?.length)$('project-summary').textContent+='\n'+selected.warnings.join('\n');
     $('project-pre').value=selected.settings?.pre ?? 5;$('project-post').value=selected.settings?.post ?? 2;
     $('project-markers').replaceChildren();
     selected.markers.filter(marker=>marker.state!=='rejected').forEach(marker=>{
       const row=document.createElement('div');row.className='project-marker';
+      const reviewed=marker.source==='manual' && marker.feedback==='missed';
       const label=document.createElement('label'), checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.checked=checked.has(marker.event_id);
       checkbox.addEventListener('change',()=>{if(checkbox.checked)checked.add(marker.event_id);else checked.delete(marker.event_id);});
-      const text=document.createElement('span');text.textContent=`${clock(marker.time)} · ${(marker.event_types || []).map(type=>typeLabels[type] || type).join(' / ') || '提示'}${marker.source==='manual'?' · 手动':marker.state==='needs_review'?' · 待确认':marker.state==='candidate'?' · 候选':''}`;
+      const text=document.createElement('span');text.textContent=`${clock(marker.time)} · ${(marker.event_types || []).map(type=>typeLabels[type] || type).join(' / ') || '提示'}${reviewed?' · 人工补标':marker.source==='manual'?' · 手动':marker.state==='needs_review'?' · 待确认':marker.state==='candidate'?' · 候选':''}`;
       if (marker.classification==='npc') text.textContent+=' · 小兵';
       label.append(checkbox,text);row.append(label);
       const button=document.createElement('button');button.type='button';button.className='secondary';button.textContent='预览片段';
@@ -187,9 +209,16 @@
         const pre=Number($('project-pre').value),post=Number($('project-post').value),duration=selected.source.metadata.duration;
         const start=Math.max(0,marker.time-pre),end=Math.min(duration,Math.max(start+.2,marker.end+post));
         await runProjectJob('/api/recording/preview',{session_id:selected.id,start,end:Math.min(end,start+45)},'preview');
-      }));row.append(button);$('project-markers').append(row);
+      }));row.append(button);
+      if(reviewed){
+        const withdraw=document.createElement('button');
+        withdraw.type='button';withdraw.className='text-button';withdraw.textContent='撤回漏标样本';
+        withdraw.addEventListener('click',safe(()=>withdrawFeedback(marker)));
+        row.append(withdraw);
+      }
+      $('project-markers').append(row);
     });
-    if(!selected.markers.length){const p=document.createElement('p');p.className='hint';p.textContent='暂无标记。可以补查提示区，或输入原片时间手动添加。';$('project-markers').append(p);}
+    if(!selected.markers.length){const p=document.createElement('p');p.className='hint';p.textContent='暂无标记。可以回看整局补标，也可以补查整段提示区。';$('project-markers').append(p);}
     $('recover-recording').hidden=!['interrupted','failed'].includes(selected.state);
     controls();
   }
@@ -202,12 +231,79 @@
     selected=result;checked=new Set(result.selection);renderProject();
   }
 
+  async function saveChangedSelection() {
+    const previous=selected.selection || [];
+    if(previous.length!==checked.size || previous.some(id=>!checked.has(id)) ||
+        Number($('project-pre').value)!==(selected.settings?.pre ?? 5) ||
+        Number($('project-post').value)!==(selected.settings?.post ?? 2)) await saveSelection();
+  }
+
+  function setReviewTime(time) {
+    $('project-marker-time').value=time;
+    $('review-position').value=time;
+    $('review-time').textContent=clock(time);
+  }
+
+  function typedReviewTime() {
+    const value=$('project-marker-time').value, time=Number(value);
+    if(String(value).trim()==='' || !Number.isFinite(time) || time<0 || time>=selected.source.metadata.duration)
+      throw new Error('请输入整局原片范围内的秒数。');
+    return time;
+  }
+
+  function reviewFrom(start,end=Math.min(selected.source.metadata.duration,start+reviewSeconds)) {
+    if(end-start<1) {
+      start=Math.max(0,end-1);
+      end=Math.min(selected.source.metadata.duration,start+1);
+    }
+    return runProjectJob('/api/recording/preview',{session_id:selected.id,start,end},'preview');
+  }
+
+  async function addMarker(time, feedback) {
+    const id=selected.id, version=projectVersion;
+    pending=true;controls();
+    try {
+      await saveChangedSelection();
+      const marker=await api('/api/recording/add-marker',{session_id:id,time,...feedback});
+      if(version!==projectVersion)return;
+      await loadProject(id,true);
+      if(selected?.id!==id)return;
+      if(feedback) {
+        const label=feedback.event_type==='other'?'其他高光':typeLabels[feedback.event_type];
+        const status=$('missed-feedback-status');
+        if(marker.feedback==='missed' && marker.event_types?.includes(feedback.event_type)) {
+          status.textContent=`已在原片 ${clock(time)} 保存「${label}」漏标。`;
+          if(feedback.event_type!=='other')status.textContent+='点“补查整段提示区”核对画面提示。';
+          if(['kill','headshot'].includes(feedback.event_type))status.textContent+='多次清晰出现的新击败奖励词可用于以后的录像。';
+        } else {
+          status.textContent='当前运行的旧版只保存了普通标记。请打开新版录制页后再保存漏标类型。';
+        }
+      }
+      await refreshSessions();
+    } finally { pending=false;controls(); }
+  }
+
+  async function withdrawFeedback(marker) {
+    const version=projectVersion, id=selected.id;
+    pending=true;controls();
+    try {
+      await saveChangedSelection();
+      const result=await api('/api/recording/remove-feedback',{session_id:id,marker_id:marker.event_id});
+      if(version!==projectVersion || selected?.id!==id)return;
+      selected=result;checked=new Set(result.selection);
+      renderProject();
+      $('missed-feedback-status').textContent=`已撤回原片 ${clock(marker.time)} 的漏标样本。`;
+      await refreshSessions();
+    } finally {pending=false;controls();}
+  }
+
   async function runProjectJob(route,body,kind) {
     if(projectJob || current.busy || activeJob)throw new Error('请先完成当前任务。');
+    const version=++previewVersion;
     pending=true;controls();
     try {
       const job=await api(route,body);
-      projectJob={id:job.id,kind,sessionId:body.session_id,previewVersion:++previewVersion};
+      projectJob={id:job.id,kind,sessionId:body.session_id,previewVersion:version};
       $('project-job').hidden=false;$('project-job-progress').value=0;
       void pollProjectJob();
     } finally {pending=false;controls();}
@@ -226,8 +322,14 @@
       if(job.state==='cancelled')return;
       if(selected?.id!==task.sessionId)return;
       if(task.kind==='preview' && task.previewVersion===previewVersion){
-        $('project-preview').src=mediaUrl(job.result.media_id);$('project-preview').hidden=false;
-        $('project-preview-label').textContent=`原片 ${clock(job.result.start)}–${clock(job.result.end)}；预览不修改原片。`;
+        review={sessionId:task.sessionId,start:job.result.start,end:job.result.end};
+        setReviewTime(review.start);
+        const video=$('project-preview');
+        video.pause();video.src=mediaUrl(job.result.media_id);video.load();video.hidden=false;
+        $('review-feedback').hidden=false;$('missed-event-type').value='';
+        $('project-preview-label').textContent=`原片 ${clock(review.start)}–${clock(review.end)}。在漏标提示出现时暂停，选择类型并保存。`;
+        $('missed-feedback-status').textContent='';
+        controls();
       } else if(task.kind==='collection'){
         $('collection-video').src=mediaUrl(job.result.media_id);$('collection-result').hidden=false;
         $('collection-summary').textContent=`${clock(job.result.duration)} · ${job.result.clips.length} 个片段 · ${job.result.selected_event_count} 处标记`;
@@ -256,10 +358,26 @@
   $('stop-recording').addEventListener('click',safe(async()=>renderStatus(await api('/api/recording/stop',{}))));
   $('mark-recording').addEventListener('click',safe(async()=>{await api('/api/recording/mark',{});renderStatus(await api('/api/recording'));}));
   $('save-project-selection').addEventListener('click',safe(saveSelection));
-  $('add-project-marker').addEventListener('click',safe(async()=>{await saveSelection();await api('/api/recording/add-marker',{session_id:selected.id,time:Number($('project-marker-time').value)});await loadProject(selected.id);}));
+  $('review-position').addEventListener('input',()=>setReviewTime(Number($('review-position').value)));
+  $('project-marker-time').addEventListener('input',()=>{
+    const time=Number($('project-marker-time').value);
+    $('review-position').value=time;$('review-time').textContent=clock(time);
+  });
+  $('review-from-time').addEventListener('click',safe(()=>reviewFrom(typedReviewTime())));
+  $('review-prev').addEventListener('click',safe(()=>reviewFrom(Math.max(0,review.start-reviewSeconds),review.start)));
+  $('review-next').addEventListener('click',safe(()=>reviewFrom(review.end)));
+  $('add-project-marker').addEventListener('click',safe(()=>addMarker(typedReviewTime())));
+  $('missed-event-type').addEventListener('change',controls);
+  for(const event of ['loadeddata','seeking','seeked','emptied']) $('project-preview').addEventListener(event,controls);
+  $('mark-missed-frame').addEventListener('click',safe(async()=>{
+    const video=$('project-preview');
+    video.pause();
+    const time=Math.max(review.start,Math.min(review.start+video.currentTime,review.end-.001));
+    await addMarker(time,{feedback:'missed',event_type:$('missed-event-type').value});
+  }));
   $('export-collection').addEventListener('click',safe(async()=>{await saveSelection();await runProjectJob('/api/recording/generate',{session_id:selected.id,mode:'collection'},'collection');}));
   $('recover-recording').addEventListener('click',safe(()=>runProjectJob('/api/recording/recover',{session_id:selected.id},'recover')));
-  $('rescan-recording').addEventListener('click',safe(async()=>{await saveSelection();await runProjectJob('/api/recording/rescan',{session_id:selected.id},'rescan');}));
+  $('rescan-recording').addEventListener('click',safe(async()=>{await saveChangedSelection();await runProjectJob('/api/recording/rescan',{session_id:selected.id},'rescan');}));
   $('cancel-project-job').addEventListener('click',safe(async()=>{if(projectJob)await api('/api/cancel',{id:projectJob.id});}));
   $('prepare-montage').addEventListener('click',safe(async()=>{
     await saveSelection();recordingMontage=selected;

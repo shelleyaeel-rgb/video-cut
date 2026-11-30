@@ -21,10 +21,12 @@ import cv2
 import numpy as np
 
 from .autodetect import _engine, _same_region, candidates_from_ocr
-from .media import Context, probe
+from .media import Context, LoggedProcess, ffmpeg_args, probe
 
 PROFILE = 'delta_16_9_v1'
 SAMPLE_FPS = 15
+MAX_SAMPLE_GAP = .25
+MAX_PROMPT_DURATION = 8.
 ROI = (.35, .59, .66, .78)
 SOLDIER_NAMES = frozenset({'哈夫克士兵', '阿萨拉卫队士兵'})
 
@@ -104,7 +106,7 @@ def _soldier_name(cue):
 
 
 class MarkerTracker:
-    """Stable live IDs; only an observed blank ends a visible notification."""
+    """Track visible notifications across brief blanks and missed OCR reads."""
     def __init__(self, emit):
         self.emit = emit
         self.active = []
@@ -117,7 +119,7 @@ class MarkerTracker:
                 cue.confidence >= .88 and cue.icon_score >= .65) else 'candidate'
         if final and state == 'candidate' or uncertain:
             state = 'needs_review'
-        if track['end'] - track['time'] > 8:
+        if track['end'] - track['time'] > MAX_PROMPT_DURATION:
             state = 'rejected'
         npc = track['npc']
         marker = {'id': track['id'], 'event_id': track['id'],
@@ -179,6 +181,14 @@ class MarkerTracker:
             # An OCR miss is not evidence that a notification disappeared.
             return
         self.blank_since = None
+        # On a bright background the glyph gate can stay open between fights.
+        # Two readings separated by more than a whole valid prompt cannot be
+        # evidence of one continuous notification. Brief OCR misses still can.
+        for track in self.active[:]:
+            last_read = track['pending'][0] if track['pending'] else track['end']
+            if pts - last_read > MAX_PROMPT_DURATION:
+                self.active.remove(track)
+                self._finish_track(track)
         used = set()
         for cue in cues[:8]:
             track = next((item for item in self.active if item['id'] not in used and
@@ -213,15 +223,18 @@ class MarkerTracker:
         if pts-self.blank_since >= .4:
             self.finish()
 
+    def _finish_track(self, track, uncertain=False):
+        self._publish(track, final=True, uncertain=uncertain)
+        if track['pending']:
+            pts, cue = track['pending']
+            pending = self._new(pts, cue)
+            self.active.remove(pending)
+            self._publish(pending, final=True, uncertain=uncertain)
+
     def finish(self, uncertain=False):
         tracks, self.active = self.active, []
         for track in tracks:
-            self._publish(track, final=True, uncertain=uncertain)
-            if track['pending']:
-                pts, cue = track['pending']
-                pending = self._new(pts, cue)
-                self.active.remove(pending)
-                self._publish(pending, final=True, uncertain=uncertain)
+            self._finish_track(track, uncertain)
 
 
 class RealtimeCore:
@@ -262,7 +275,7 @@ class RealtimeCore:
             if pts <= self.last_pts:
                 self.gap(pts, self.last_pts, 'non_monotonic_pts')
                 return
-            if pts-self.last_pts > .25:
+            if pts-self.last_pts > MAX_SAMPLE_GAP:
                 self.gap(self.last_pts, pts, 'sample_gap')
             if geometry != self.geometry:
                 self.gap(self.last_pts, pts, 'geometry_changed')
@@ -507,13 +520,15 @@ class Detector:
                              'processed_pts': self.processed_pts})
 
 
-def rescan_file(path, intervals, *, on_marker=None, ctx=None):
+def rescan_file(path, intervals, *, on_marker=None, ctx=None, duration=None, progress_limit=100):
     """Offline job entry: recheck only requested ranges, using source frame PTS.
 
     Uses OpenCV's decoded-frame timestamp, not OCR elapsed time. Run outside the
     capture callback. This does not discover unreported gate false negatives.
     """
     ctx = ctx or Context()
+    if duration is None:
+        duration = probe(path, ctx)['duration']
     capture = cv2.VideoCapture(str(path))
     if not capture.isOpened():
         raise ValueError('无法打开待补扫录像。')
@@ -525,7 +540,8 @@ def rescan_file(path, intervals, *, on_marker=None, ctx=None):
             end = float(interval['end'] if isinstance(interval, dict) else interval[1])
             if not math.isfinite(start+end) or start < 0 or end < start:
                 raise ValueError('补扫范围无效。')
-            ranges.append((max(0., start-1), end+1))
+            if max(0., start-1) < duration:
+                ranges.append((max(0., start-1), min(duration, end+1)))
         merged = []
         for start, end in sorted(ranges):
             if merged and start <= merged[-1][1]:
@@ -560,23 +576,87 @@ def rescan_file(path, intervals, *, on_marker=None, ctx=None):
                     break
                 if pts < next_pts-1e-4:
                     continue
+                if core.last_pts is None and pts-start > MAX_SAMPLE_GAP:
+                    gaps.append({'start': start, 'end': pts, 'reason': 'rescan_late_start'})
                 crop, meta = prepare_sample(frame)
                 core.process(crop, pts, meta)
                 next_pts = pts+1/SAMPLE_FPS
                 if time.monotonic()-updated > 1:
-                    ctx.update('补查三角洲提示区', 100*min(total, completed+pts-start)/max(total, .001),
+                    ctx.update('补查三角洲提示区', progress_limit*min(total, completed+pts-start)/max(total, .001),
                                f'已分析到 {pts:.1f} 秒')
                     updated = time.monotonic()
+            if core.last_pts is None or end-core.last_pts > MAX_SAMPLE_GAP:
+                gaps.append({'start': start if core.last_pts is None else core.last_pts,
+                             'end': end, 'reason': 'rescan_incomplete_range'})
             result = core.finish()
             markers.extend(dict(marker, source='rescan') for marker in result['markers'])
             stats.append(result['stats'])
             completed += end-start
     finally:
         capture.release()
-    return {'markers': markers, 'events': markers, 'gaps': gaps, 'stats': stats, 'state': 'complete'}
+    return {'markers': markers, 'events': markers, 'gaps': gaps, 'stats': stats,
+            'state': 'incomplete' if gaps else 'complete'}
 
 
-def scan_recording(video, ctx=None, intervals=None):
+def scan_warfare_rewards(video, meta, ctx, start_progress=0, *, learned_terms=None):
+    from .warfare import WarfareDetector, warfare_roi
+    width, height = meta['width'], meta['height']
+    duration = meta['duration']
+    x, y, right, bottom = warfare_roi(width, height)
+    w, h = right - x, bottom - y
+    fps = 4
+    crop = f'fps={fps}:start_time=0,crop=w={w}:h={h}:x={x}:y={y}:exact=1'
+    args = ffmpeg_args() + ['-xerror', '-i', video, '-map', '0:v:0', '-an', '-sn', '-vf', crop,
+                            '-pix_fmt', 'bgr24', '-f', 'rawvideo', '-']
+    detector, frames = WarfareDetector(learned_terms=learned_terms), 0
+    updated = time.monotonic()
+    ctx.update('补查整局个人击败经验', start_progress)
+    with LoggedProcess(args, ctx) as child:
+        while True:
+            ctx.check()
+            data = child.process.stdout.read(w * h * 3)
+            if not data:
+                break
+            if len(data) != w * h * 3:
+                raise ValueError('全面战场积分区画面不完整，补查已中止。')
+            pts = frames / fps
+            detector.process_crop(np.frombuffer(data, np.uint8).reshape(h, w, 3), pts, source_size=(width, height))
+            frames += 1
+            if time.monotonic() - updated >= 1:
+                ctx.update('补查整局个人击败经验', start_progress + (100-start_progress) * min(1, pts/duration),
+                           f'已检查 {pts:.1f} / {duration:.1f} 秒')
+                updated = time.monotonic()
+        child.process.wait(timeout=15)
+        child.check_result()
+    if not frames or frames / fps < duration - .5:
+        raise ValueError('原片未完整解码，全面战场积分区补查已中止。')
+    return detector.finish()
+
+
+def combine_warfare_markers(legacy, rewards):
+    """Merge overlapping readings of one kill across the two HUD layouts."""
+    events = list(legacy)
+    available = {i for i, marker in enumerate(legacy) if marker.get('state') != 'rejected'
+                 and set(marker['event_types']).intersection(('kill', 'headshot'))}
+    for reward in rewards:
+        nearby = [i for i in available if max(legacy[i]['time'], reward['time']) <=
+                  min(legacy[i]['end'], reward['end']) + .25]
+        if not nearby:
+            events.append(reward)
+            continue
+        index = min(nearby, key=lambda i: abs(legacy[i]['time'] - reward['time']))
+        previous = legacy[index]
+        available.remove(index)
+        events[index] = {**previous, **reward, 'time': min(previous['time'], reward['time']),
+                         'end': max(previous['end'], reward['end']),
+                         'classification': previous.get('classification', 'unknown'),
+                         'event_types': ['headshot' if 'headshot' in previous['event_types'] + reward['event_types']
+                                         else 'kill'],
+                         'evidence': previous.get('evidence', []) + reward['evidence']}
+    return sorted(events, key=lambda m: m['time'])
+
+
+def scan_recording(video, ctx=None, intervals=None, *, learned_terms=None):
     """Public offline job API; no screen capture, only the finalized recording."""
     ctx = ctx or Context()
     meta = probe(video, ctx)
@@ -585,7 +665,14 @@ def scan_recording(video, ctx=None, intervals=None):
         raise ValueError('实时识别首版仅支持 SDR 录像。')
     selected = intervals if intervals is not None else [[0., meta['duration']]]
     ctx.update('补查三角洲提示区', 0)
-    result = rescan_file(video, selected, ctx=ctx)
+    result = rescan_file(video, selected, ctx=ctx, duration=meta['duration'], progress_limit=55) if selected else {
+        'markers': [], 'events': [], 'gaps': [], 'stats': [], 'state': 'complete'}
     result.update(duration=meta['duration'], profile=PROFILE)
-    ctx.update('提示区补查完成', 100, f"找到 {len(result['markers'])} 处提示")
+    if result['gaps']:
+        ctx.update('提示区补查有缺口', 100, f"有 {len(result['gaps'])} 段画面未能完整检查")
+    else:
+        rewards = scan_warfare_rewards(video, meta, ctx, start_progress=55 if selected else 0,
+                                      learned_terms=learned_terms)
+        result['markers'] = result['events'] = combine_warfare_markers(result['markers'], rewards)
+        ctx.update('提示区补查完成', 100, f"找到 {len(result['markers'])} 处提示")
     return result

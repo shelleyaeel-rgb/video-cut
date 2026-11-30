@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from videocut.project_store import ProjectStore
-from videocut.recording import DELTA_FULLSCREEN, RecordingManager
+from videocut.recording import DELTA_FULLSCREEN, RecordingManager, rescan_recording
 
 
 METADATA = {'duration': 12., 'width': 1920, 'height': 1080,
@@ -164,6 +164,23 @@ class RecordingLifecycleTests(unittest.TestCase):
         self.assertEqual(project['options']['source'], DELTA_FULLSCREEN)
         self.assertEqual(project['capture_source'], game)
         self.assertEqual(project['state'], 'ready')
+
+    def test_partial_manual_rescan_keeps_existing_events_and_selection(self):
+        manager, backend = self.manager()
+        ident = manager.start(OPTIONS)['session_id']
+        self.wait_state(manager, 'recording')
+        manager.manual_marker()
+        backend.on_sample(None, 4., {})
+        manager.stop()
+        self.assertTrue(manager.finished.wait(3))
+        before = self.store.get_session(ident)
+        partial = {'state': 'complete', 'markers': [], 'gaps': [{'start': 1., 'end': 12.}]}
+        with patch('videocut.realtime.scan_recording', return_value=partial):
+            with self.assertRaisesRegex(RuntimeError, '原有标记已保留'):
+                rescan_recording(self.store, ident)
+        after = self.store.get_session(ident)
+        self.assertEqual((after['markers'], after['selection'], after['revision']),
+                         (before['markers'], before['selection'], before['revision']))
 
     def test_cancel_while_game_is_minimized_starts_no_capture_or_export(self):
         manager, backend = self.manager()
@@ -332,7 +349,7 @@ class RecordingLifecycleTests(unittest.TestCase):
     def test_stop_seals_once_fills_gaps_and_exports_without_a_browser(self):
         manager, backend = self.manager()
         in_scan, release = threading.Event(), threading.Event()
-        def scan(path, ctx, intervals):
+        def scan(path, ctx, intervals, *, learned_terms=None):
             self.assertEqual(path, backend.path)
             self.assertEqual(intervals[0]['start'], 7)
             in_scan.set()

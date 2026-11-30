@@ -25,4 +25,5 @@
 .montage-progress,.montage-result{border-top:1px solid var(--line);margin-top:20px;padding-top:16px}
 .montage-result{border-top:0;border-bottom:1px solid var(--line);margin:0 0 20px;padding:0 0 20px}
 #auto-montage-summary{white-space:pre-line}
+.manual-marker-row select{width:auto}
 @media(max-width:560px){.montage-options{grid-template-columns:1fr}}

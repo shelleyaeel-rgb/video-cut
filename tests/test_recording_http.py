@@ -142,6 +142,30 @@ class RecordingHttpTests(unittest.TestCase):
             self.assertEqual(self.request('/api/recording/add-marker', {'session_id': self.session['id'], 'time': position})[0], 400)
         self.assertEqual(len(self.store.get_session(self.session['id'])['markers']), 1)
 
+    def test_typed_miss_reloads_with_verified_source_and_old_manual_request_still_works(self):
+        route = '/api/recording/add-marker'
+        ident = self.session['id']
+        status, old = self.request(route, {'session_id': ident, 'time': 4.})
+        self.assertEqual(status, 200)
+        self.assertEqual(old['event_types'], ['other'])
+        self.assertNotIn('feedback', old)
+        body = {'session_id': ident, 'time': 6.654321, 'event_type': 'knockdown', 'feedback': 'missed'}
+        status, marker = self.request(route, {**body, 'source': 'automatic', 'source_signature': 'client'})
+        self.assertEqual(status, 200)
+        self.assertEqual(marker['source'], 'manual')
+        self.assertEqual(marker['feedback'], 'missed')
+        self.assertEqual(marker['time_us'], 6_654_321)
+        self.assertEqual(marker['event_types'], ['knockdown'])
+        self.recorder.store = ProjectStore(self.store.path)
+        _, project = self.request('/api/recording/project?id='+ident)
+        self.assertEqual(marker['source_signature'], project['source']['signature'])
+        self.assertIn(marker, project['markers'])
+        for invalid in ({'event_type': 'bogus'}, {'feedback': 'automatic'}):
+            self.assertEqual(self.request(route, {**body, **invalid})[0], 400)
+        self.source.write_bytes(b'different recording')
+        self.assertEqual(self.request(route, {**body, 'time': 7.})[0], 400)
+        self.assertEqual(self.store.get_session(ident)['markers'], project['markers'])
+
     def test_cancel_render_never_stops_recorder(self):
         started, release = threading.Event(), threading.Event()
         def render(spec, ctx, ident, **kwargs):

@@ -53,6 +53,74 @@ class ProjectStoreTests(unittest.TestCase):
         self.store.upsert_marker(self.ident, {'end': 1.5}, manual['id'])
         self.assertEqual(self.store.get_session(self.ident)['selection'], [])
 
+    def test_retrying_reviewed_miss_after_reopen_preserves_exclusion_and_exact_source_frame(self):
+        asset = self.seal()['source']
+        marker = self.store.add_review_marker(self.ident, 11.234567, feedback='missed', event_type='headshot')
+        self.assertEqual(marker['time_us'], 11_234_567)
+        self.assertEqual(marker['end_us'], marker['time_us'])
+        self.assertEqual(marker['source_signature'], asset['signature'])
+        self.assertEqual(marker['event_types'], ['headshot'])
+        self.assertEqual(marker['source'], 'manual')
+        self.assertEqual(marker['feedback'], 'missed')
+        revision = self.store.update_selection(self.ident, [])['revision']
+        reopened = ProjectStore(self.store.path)
+        retry = reopened.add_review_marker(self.ident, 11.234567, feedback='missed', event_type='headshot')
+        self.assertEqual(retry, marker)
+        session = reopened.get_session(self.ident)
+        self.assertEqual(session['markers'], [marker])
+        self.assertEqual(session['revision'], revision)
+        self.assertEqual(session['selection'], [])
+
+    def test_full_rescan_grades_typed_samples_against_new_independent_predictions(self):
+        self.seal()
+        self.store.upsert_marker(self.ident, {'time': 5., 'source': 'manual', 'event_types': ['kill']})
+        for time, kind in ((10., 'kill'), (10.5, 'kill'), (20., 'kill'), (30., 'knockdown'),
+                           (40.123456, 'knockdown'), (45., 'other')):
+            self.store.add_review_marker(self.ident, time, feedback='missed', event_type=kind)
+        # Prior automatic results and the ordinary/other manual marks are not scoring inputs.
+        self.store.upsert_marker(self.ident, {'time': 20., 'state': 'confirmed', 'event_types': ['kill']})
+        self.store.update_selection(self.ident, [])
+        result = self.store.replace_automatic_markers(self.ident, [
+            {'time': 10.25},
+            {'time': 20., 'state': 'candidate', 'event_types': ['kill']},
+            {'time': 30., 'state': 'confirmed', 'event_types': ['headshot']},
+            {'time_us': 40_000_000, 'end_us': 40_500_000, 'state': 'confirmed', 'event_types': ['knockdown']},
+        ])
+        self.assertEqual(result['rescan_summary']['feedback'], {
+            'samples': 5, 'matched': 2, 'missed': 3, 'by_type': {
+                'kill': {'samples': 3, 'matched': 1, 'missed': 2},
+                'knockdown': {'samples': 2, 'matched': 1, 'missed': 1}}})
+        reopened = ProjectStore(self.store.path).get_session(self.ident)
+        self.assertEqual(reopened['rescan_summary'], result['rescan_summary'])
+        self.assertEqual(sorted(m['time_us'] for m in reopened['markers'] if m.get('feedback') == 'missed'),
+                         [10_000_000, 10_500_000, 20_000_000, 30_000_000, 40_123_456, 45_000_000])
+        self.assertEqual(reopened['selection'], [])
+
+    def test_one_multitype_automatic_event_cannot_cover_two_reviewed_samples(self):
+        self.seal()
+        self.store.add_review_marker(self.ident, 5.2, feedback='missed', event_type='headshot')
+        self.store.add_review_marker(self.ident, 5.8, feedback='missed', event_type='kill')
+        result = self.store.replace_automatic_markers(self.ident, [
+            {'time': 5., 'end': 6., 'state': 'confirmed', 'event_types': ['kill', 'headshot']}])
+        score = result['rescan_summary']['feedback']
+        self.assertEqual((score['samples'], score['matched'], score['missed']), (2, 1, 1))
+        self.assertEqual(sum(row['matched'] for row in score['by_type'].values()), 1)
+
+    def test_source_resealed_after_recovery_does_not_inherit_feedback_from_different_frames(self):
+        self.seal()
+        original = self.store.add_review_marker(self.ident, 15., feedback='missed', event_type='kill')
+        self.video.write_bytes(b'recovered recording with a different timeline')
+        self.seal()
+        prediction = [{'time': 15., 'state': 'confirmed', 'event_types': ['kill']}]
+        result = self.store.replace_automatic_markers(self.ident, prediction)
+        self.assertEqual(result['rescan_summary']['feedback']['samples'], 0)
+        self.assertIn(original, result['markers'])
+        reviewed = self.store.add_review_marker(self.ident, 15., feedback='missed', event_type='kill')
+        self.assertNotEqual(reviewed['id'], original['id'])
+        self.assertNotEqual(reviewed['source_signature'], original['source_signature'])
+        score = self.store.replace_automatic_markers(self.ident, prediction)['rescan_summary']['feedback']
+        self.assertEqual((score['samples'], score['matched']), (1, 1))
+
     def test_constructor_does_not_recover_active_session_and_recovery_keeps_media(self):
         self.store.update_session(self.ident, 'recording', detection_state='degraded')
         second = ProjectStore(self.store.path)

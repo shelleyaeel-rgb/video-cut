@@ -278,6 +278,107 @@ test('a late preview cannot display media belonging to the previously selected p
   assert.equal(p.node('export-collection').disabled,false);
 });
 
+test('an unmarked full recording can be reviewed, and a missed event saves the original frame time',async()=>{
+  const session=project('project-a',{markers:[],selection:[]});
+  let slice;
+  const p=page({sessions:[session],onRequest:(route,body)=>{
+    if(route==='/api/recording/preview'){slice=body;return {id:'review'};}
+    if(route==='/api/job?id=review')return {id:'review',state:'complete',result:{...slice,media_id:'review-slice'}};
+    if(route==='/api/recording/add-marker'){
+      const marker={...body,source:'manual',state:'confirmed',event_types:[body.event_type],event_id:'user-miss',end:body.time};
+      session.markers.push(marker);session.selection.push(marker.event_id);
+      return marker;
+    }
+  }});
+  await settle();await p.open();
+  const slider=p.node('review-position');
+  slider.value='21.125';await slider.handlers.input();
+  await p.click('review-from-time');
+  assert.deepEqual(slice,{session_id:'project-a',start:21.125,end:51.125});
+  const video=p.node('project-preview'), type=p.node('missed-event-type');
+  type.value='headshot';await type.handlers.change();
+  assert.equal(p.node('mark-missed-frame').disabled,true);
+  video.currentTime=3.375;video.readyState=2;await video.handlers.loadeddata();
+  video.seeking=true;await video.handlers.seeking();assert.equal(p.node('mark-missed-frame').disabled,true);
+  video.seeking=false;await video.handlers.seeked();await p.click('mark-missed-frame');
+  assert.deepEqual(p.requests.find(item=>item.route==='/api/recording/add-marker').body,
+    {session_id:'project-a',time:24.5,feedback:'missed',event_type:'headshot'});
+  assert.equal(video.hidden,false);
+  assert.match(p.node('missed-feedback-status').textContent,/00:24\.5.*爆头击杀/);
+  assert.match(p.node('missed-feedback-status').textContent,/多次清晰出现的新击败奖励词/);
+  assert.match(p.node('project-markers').children[0].children[0].children[1].textContent,/人工补标/);
+  await p.click('review-next');
+  assert.deepEqual(slice,{session_id:'project-a',start:51.125,end:80});
+  assert.equal(p.node('review-next').disabled,true);
+  await p.click('review-prev');
+  assert.deepEqual(slice,{session_id:'project-a',start:21.125,end:51.125});
+});
+
+test('typed manual markers retain their original meaning and invalid source times are rejected',async()=>{
+  const p=page({onRequest:route=>{if(route==='/api/recording/add-marker')return {source:'manual'};}});
+  await settle();await p.open();
+  p.node('project-marker-time').value='80';await p.click('review-from-time');
+  assert.ok(!p.requests.some(item=>item.route==='/api/recording/preview'));
+  p.node('project-marker-time').value='41.5';await p.click('add-project-marker');
+  assert.deepEqual(p.requests.find(item=>item.route==='/api/recording/add-marker').body,{session_id:'project-a',time:41.5});
+});
+
+test('rescanning keeps the default selection automatic and persists actual review edits',async()=>{
+  for(const edited of [false,true]) {
+    const p=page({onRequest:route=>{
+      if(route==='/api/recording/rescan')return {id:'rescan'};
+      if(route==='/api/job?id=rescan')return {id:'rescan',state:'running'};
+    }});
+    await settle();await p.open();
+    if(edited) {
+      const box=p.node('project-markers').children[0].children[0].children[0];
+      box.checked=false;await box.handlers.change();
+    }
+    await p.click('rescan-recording');
+    const edits=p.requests.filter(item=>item.route==='/api/recording/selection');
+    assert.equal(edits.length,edited?1:0);
+    if(edited)assert.deepEqual(edits[0].body.selected_ids,[]);
+    assert.ok(p.requests.some(item=>item.route==='/api/recording/rescan'));
+  }
+});
+
+test('last rescan reports its matches against typed user samples independently of the number of markers',async()=>{
+  const feedback={samples:3,matched:1,missed:2,by_type:{kill:{samples:2,matched:1,missed:1},knockdown:{samples:1,matched:0,missed:1}}};
+  const p=page({sessions:[project('project-a',{rescan_summary:{feedback,learned_terms:['穿透击败','特殊击败']}}),project('project-b')]});
+  await settle();await p.open();
+  assert.match(p.node('project-summary').textContent,/3 个人工样本，识别命中 1 个，仍漏 2 个/);
+  assert.match(p.node('project-summary').textContent,/普通击杀 1\/2，击倒 0\/1/);
+  assert.match(p.node('project-summary').textContent,/穿透击败、特殊击败/);
+  await p.open(1);
+  assert.doesNotMatch(p.node('project-summary').textContent,/人工样本|穿透击败/);
+});
+
+test('withdrawal targets only a reviewed manual miss and preserves unrelated selection edits',async()=>{
+  const base=project(), automatic=base.markers[0];
+  const manual={...automatic,source:'manual',event_id:'plain-manual'};
+  const reviewed={...manual,feedback:'missed',event_id:'reviewed-miss'};
+  const session={...base,markers:[automatic,manual,reviewed],selection:[automatic.event_id,manual.event_id,reviewed.event_id]};
+  const p=page({sessions:[session],onRequest:(route,body)=>{
+    if(route==='/api/recording/remove-feedback'){
+      session.markers=session.markers.filter(m=>m.event_id!==body.marker_id);
+      session.selection=session.selection.filter(id=>id!==body.marker_id);
+      return session;
+    }
+  }});
+  await settle();await p.open();
+  const rows=p.node('project-markers').children;
+  assert.equal(rows[0].children.length,2);
+  assert.equal(rows[1].children.length,2);
+  const box=rows[0].children[0].children[0];box.checked=false;await box.handlers.change();
+  const withdraw=rows[2].children[2];
+  assert.equal(withdraw.textContent,'撤回漏标样本');
+  await p.click(withdraw);
+  assert.deepEqual(p.requests.find(x=>x.route==='/api/recording/remove-feedback').body,
+    {session_id:'project-a',marker_id:'reviewed-miss'});
+  assert.deepEqual(session.selection,['plain-manual']);
+  assert.equal(p.node('project-markers').children.length,2);
+});
+
 test('a late project load cannot replace the latest selected project or its event IDs',async()=>{
   const waiting=deferred();
   const p=page({sessions:[project(),project('project-b')],onRequest:async(route)=>{

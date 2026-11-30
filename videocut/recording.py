@@ -466,10 +466,12 @@ class RecordingManager:
             ranges = session['coverage']
             has_live = any(m.get('source') != 'manual' and m.get('state') == 'confirmed'
                            for m in session['markers'])
-            if options.get('detect', True) and (ranges or not has_live):
+            if options.get('detect', True):
                 from .realtime import scan_recording
                 try:
-                    report = scan_recording(session_source(session), ctx, intervals=ranges if has_live else None)
+                    vocabulary = self.store.learned_reward_terms()
+                    report = scan_recording(session_source(session), ctx, intervals=ranges if has_live else None,
+                                            learned_terms=vocabulary)
                     ctx.check()
                     if report.get('state') != 'complete' or report.get('gaps'):
                         raise RuntimeError('提示区补查未完整结束。')
@@ -594,10 +596,21 @@ def rescan_recording(store, ident, ctx=None):
     if session.get('state') != 'ready':
         raise ValueError('请先停止录制或恢复录像。')
     source = session_source(session)
-    report = scan_recording(source, ctx)
+    signature = session['source']['signature']
+    feedback = [m for m in session['markers'] if m.get('source') == 'manual' and
+                m.get('feedback') == 'missed' and m.get('source_signature') == signature]
+    saved = session.get('reward_vocabulary', {})
+    learned = dict(saved['terms']) if saved.get('signature') == signature else {}
+    if feedback:
+        from .reward_learning import learn_reward_terms
+        ctx.update('从人工漏标核对个人击败经验词', 0)
+        learned.update(learn_reward_terms(source, feedback, signature, ctx))
+    vocabulary = {**store.learned_reward_terms(exclude_session=ident), **learned}
+    report = scan_recording(source, ctx, learned_terms=vocabulary)
     ctx.check()
-    if report.get('state') != 'complete':
+    if report.get('state') != 'complete' or report.get('gaps'):
         raise RuntimeError('提示区补查未完整结束，原有标记已保留。')
-    store.replace_automatic_markers(ident, report['markers'])
+    store.replace_automatic_markers(ident, report['markers'], learned_terms=learned,
+                                    expected_feedback=[m['id'] for m in feedback], expected_signature=signature)
     store.update_session(ident, detection_state=report.get('state', 'complete'))
     return store.get_session(ident)

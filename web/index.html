@@ -44,8 +44,14 @@
         <div class="project-toolbar"><div><label for="project-pre">标记前 / 秒</label><input id="project-pre" type="number" min="0" max="30" step="0.5" value="5"></div><div><label for="project-post">标记后 / 秒</label><input id="project-post" type="number" min="0" max="30" step="0.5" value="2"></div><button class="secondary" id="save-project-selection" type="button">保存选择</button></div>
         <p class="hint">原声集锦保留全部勾选片段，自动合并重叠范围；混剪会根据目标时长精选。</p>
         <div class="project-marker-list" id="project-markers"></div>
-        <div class="manual-marker-row"><label for="project-marker-time">补充标记 / 原片秒数</label><input id="project-marker-time" type="number" min="0" step="0.1" value="0"><button class="secondary" id="add-project-marker" type="button">添加</button></div>
-        <video id="project-preview" controls playsinline hidden></video><p id="project-preview-label" class="hint" role="status"></p>
+        <h3>回看整局与补标</h3>
+        <label for="review-position">原片位置 <output id="review-time">00:00.0</output></label><input id="review-position" type="range" min="0" max="0" step="0.001" value="0">
+        <div class="manual-marker-row"><label for="project-marker-time">原片秒数</label><input id="project-marker-time" type="number" min="0" step="0.001" value="0"><button class="secondary" id="review-from-time" type="button">从此处回看</button><button class="text-button" id="add-project-marker" type="button">在此添加普通标记</button></div>
+        <video id="project-preview" aria-label="录制原片片段" controls playsinline hidden></video><p id="project-preview-label" class="hint" role="status"></p>
+        <div id="review-feedback" hidden>
+          <div class="manual-marker-row"><button class="secondary" id="review-prev" type="button">上一段</button><button class="secondary" id="review-next" type="button">下一段</button><label for="missed-event-type">漏标类型</label><select id="missed-event-type"><option value="">请选择</option><option value="knockdown">击倒</option><option value="kill">普通击杀</option><option value="headshot">爆头击杀</option><option value="other">其他高光（仅补标）</option></select><button class="secondary" id="mark-missed-frame" type="button">保存当前画面为漏标</button></div>
+          <p id="missed-feedback-status" class="hint" role="status"></p>
+        </div>
         <div class="project-actions"><button id="export-collection" class="primary" type="button">导出原声集锦</button><button id="prepare-montage" class="secondary" type="button">选择音乐与特效 →</button><button id="rescan-recording" class="text-button" type="button">补查整段提示区</button><button id="recover-recording" class="secondary" type="button" hidden>恢复中断录像</button></div>
         <div id="project-job" hidden><div class="progress-title"><strong id="project-job-stage">准备中</strong><button id="cancel-project-job" class="text-button" type="button">取消</button></div><progress id="project-job-progress" max="100" value="0"></progress><p id="project-job-detail" class="hint" role="status"></p></div>
         <div id="collection-result" hidden><video id="collection-video" controls playsinline></video><p id="collection-summary" class="hint"></p><a id="download-collection" class="primary" download="highlights.mp4">保存原声集锦 ↓</a></div>

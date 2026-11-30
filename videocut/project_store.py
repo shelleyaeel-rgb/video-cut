@@ -1,6 +1,8 @@
 """Durable recording sessions, markers and non-destructive edit selections."""
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
@@ -69,6 +71,50 @@ def _marker_values(marker, previous=None):
 def _recognized_text(marker):
     return {''.join(text.split()).casefold() for entry in marker.get('evidence', [])
             if isinstance(entry, dict) and isinstance(text := entry.get('text'), str) and text.strip()}
+
+
+def _feedback_score(markers, detections):
+    """One confirmed automatic event can account for at most one reviewed sample."""
+    samples = sorted((m['time'], m['event_types'][0]) for m in markers if m.get('source') == 'manual'
+                     and m.get('feedback') == 'missed' and m['event_types'][0] in ('kill', 'knockdown', 'headshot'))
+    times = [position for position, kind in samples]
+    choices = [[] for sample in samples]
+    for marker in detections:
+        if marker.get('source') == 'manual' or marker.get('state') != 'confirmed':
+            continue
+        first = bisect_left(times, marker['time'] - 1)
+        last = bisect_right(times, marker['end'] + 1)
+        for sample in range(first, last):
+            if samples[sample][1] in marker['event_types']:
+                choices[sample].append(marker['id'])
+
+    owners, matches = {}, {}
+    for sample in range(len(samples)):
+        # Reassign overlapping windows if necessary to find a one-to-one match.
+        queue, parents = deque([sample]), {}
+        while queue:
+            current = queue.popleft()
+            for event in choices[current]:
+                if event in parents:
+                    continue
+                parents[event] = current
+                if event in owners:
+                    queue.append(owners[event])
+                    continue
+                while event is not None:
+                    owner = parents[event]
+                    previous = matches.get(owner)
+                    owners[event], matches[owner] = owner, event
+                    event = previous
+                queue.clear()
+                break
+    by_type = {}
+    for index, (_, kind) in enumerate(samples):
+        row = by_type.setdefault(kind, {'samples': 0, 'matched': 0, 'missed': 0})
+        row['samples'] += 1
+        row['matched' if index in matches else 'missed'] += 1
+    return {**{key: sum(row[key] for row in by_type.values()) for key in ('samples', 'matched', 'missed')},
+            'by_type': by_type}
 
 
 class ProjectStore:
@@ -204,6 +250,56 @@ class ProjectStore:
             ids = [row['id'] for row in db.execute('SELECT id FROM sessions ORDER BY created_at DESC LIMIT ?', (limit,))]
             return [self._snapshot(db, ident) for ident in ids]
 
+    def add_review_marker(self, session_id, position, *, feedback=None, event_type='other'):
+        session = self.get_session(session_id)
+        source = session['source']
+        if session['state'] != 'ready' or not source:
+            raise ValueError('请先恢复或完成录像。')
+        if file_signature(source['path']) != source['signature']:
+            raise ValueError('原始录制文件已改变，请重新检查录制工程。')
+        position_us = seconds_to_us(position)
+        if position_us >= seconds_to_us(source['metadata']['duration']):
+            raise ValueError('标记时间必须位于录像内。')
+        if feedback not in (None, 'missed') or event_type not in ('kill', 'knockdown', 'headshot', 'other'):
+            raise ValueError('不支持的标记反馈或事件类型。')
+        marker = {'time_us': position_us, 'end_us': position_us, 'source': 'manual', 'state': 'confirmed',
+                  'event_types': [event_type], 'confidence': 1., 'reason': '录后手动标记'}
+        ident = None
+        if feedback == 'missed':
+            marker.update(feedback=feedback, source_signature=source['signature'], reason='回看原片确认的漏标')
+            ident = uuid.uuid5(uuid.NAMESPACE_URL, f"videocut/{session_id}/{source['signature']}/{position_us}/{event_type}").hex
+        return self.upsert_marker(session_id, marker, ident)
+
+    def remove_feedback(self, session_id, marker_id):
+        with self._connect(write=True) as db:
+            session = self._snapshot(db, session_id)
+            marker = next((m for m in session['markers'] if m['id'] == marker_id), {})
+            if session['state'] != 'ready' or marker.get('source') != 'manual' or marker.get('feedback') != 'missed':
+                raise ValueError('只能撤回这个已封存工程中的人工漏标样本。')
+            db.execute('DELETE FROM markers WHERE session_id=? AND id=?', (session_id, marker_id))
+            selection = [ident for ident in session['selection'] if ident != marker_id]
+            db.execute('UPDATE edits SET revision=revision+1,selection_json=? WHERE session_id=?',
+                       (_json(selection) if session['selection_explicit'] else None, session_id))
+            details = json.loads(self._require(db, session_id)['details_json'])
+            # Revalidate this source's vocabulary on its next full rescan.
+            details.pop('reward_vocabulary', None)
+            if 'rescan_summary' in details:
+                details['rescan_summary'].pop('feedback', None)
+                details['rescan_summary'].pop('learned_terms', None)
+            db.execute('UPDATE sessions SET updated_at=?,details_json=? WHERE id=?', (_now(), _json(details), session_id))
+            return self._snapshot(db, session_id)
+
+    def learned_reward_terms(self, exclude_session=None):
+        terms = {}
+        with self._connect() as db:
+            for row in db.execute('''SELECT s.details_json, a.signature FROM sessions s
+                    JOIN assets a ON a.session_id=s.id WHERE s.state='ready' AND s.id != ?''',
+                    (exclude_session or '',)):
+                profile = json.loads(row['details_json']).get('reward_vocabulary', {})
+                if profile.get('signature') == row['signature']:
+                    terms.update(profile['terms'])
+        return terms
+
     def upsert_marker(self, session_id, marker, marker_id=None):
         if not isinstance(marker, dict):
             raise ValueError('事件标记无效。')
@@ -214,6 +310,9 @@ class ProjectStore:
             self._require(db, session_id)
             old = db.execute('SELECT * FROM markers WHERE session_id=? AND id=?', (session_id, ident)).fetchone()
             begin, end, payload = _marker_values(marker, self._marker(old) if old else None)
+            if old and payload.get('feedback') == 'missed' and (begin, end, payload) == (
+                    old['time_us'], old['end_us'], json.loads(old['payload_json'])):
+                return self._marker(old)
             db.execute('''INSERT INTO markers VALUES (?,?,?,?,?) ON CONFLICT(session_id,id)
                           DO UPDATE SET time_us=excluded.time_us,end_us=excluded.end_us,payload_json=excluded.payload_json''',
                        (ident, session_id, begin, end, _json(payload)))
@@ -312,7 +411,8 @@ class ProjectStore:
             db.execute('UPDATE sessions SET updated_at=? WHERE id=?', (_now(), session_id))
             return self._snapshot(db, session_id)
 
-    def replace_automatic_markers(self, session_id, markers, *, keep_existing=False):
+    def replace_automatic_markers(self, session_id, markers, *, keep_existing=False,
+                                  learned_terms=None, expected_feedback=None, expected_signature=None):
         """Commit a completed rescan, preserving manual markers and review intent.
 
         One-to-one nearby matches of the same event type retain their UUID.
@@ -322,6 +422,7 @@ class ProjectStore:
         """
         if not isinstance(markers, list) or any(not isinstance(item, dict) for item in markers):
             raise ValueError('补扫事件清单无效。')
+        from .warfare import PROFILE as warfare_profile
         with self._connect(write=True) as db:
             current = self._snapshot(db, session_id)
             asset = current['source']
@@ -329,16 +430,30 @@ class ProjectStore:
                 raise ValueError('请先封存录像，再补扫事件。')
             if file_signature(asset['path']) != asset['signature']:
                 raise ValueError('原始录制文件已改变，请重新检查录制工程。')
+            if expected_signature is not None and expected_signature != asset['signature']:
+                raise ValueError('补查期间原片已更换，请重新补查。')
+            feedback = [m for m in current['markers'] if m.get('feedback') == 'missed' and
+                        m.get('source') == 'manual' and m.get('source_signature') == asset['signature']]
+            if expected_feedback is not None and set(expected_feedback) != {m['id'] for m in feedback}:
+                raise ValueError('补查期间人工漏标样本有变动，请重新补查。')
             old = [item for item in current['markers'] if item.get('source') != 'manual']
             available = {item['event_id']: item for item in old}
             replacements, matched = [], 0
             for incoming in sorted(markers, key=lambda item: _marker_values(item)[0]):
                 begin, end, payload = _marker_values(incoming)
                 types = set(payload['event_types'])
+                reward = payload.get('profile') == warfare_profile and payload.get('state') == 'confirmed'
                 choices = sorted((abs(begin-item['time_us']), ident)
                                  for ident, item in available.items()
                                  if types == set(item.get('event_types', ['kill']))
                                  and abs(begin-item['time_us']) <= 750_000)
+                if reward and not choices:
+                    # The live HUD may first show a generic kill while the XP
+                    # stack later confirms a headshot from the same encounter.
+                    choices = sorted((abs(begin-item['time_us']), ident) for ident, item in available.items()
+                                     if item.get('profile') != warfare_profile and item.get('state') != 'rejected'
+                                     and set(item['event_types']).intersection(('headshot', 'kill'))
+                                     and max(begin, item['time_us']) <= min(end, item['end_us']) + 250_000)
                 if keep_existing and not choices:
                     # A gap can start in the middle of an already-visible cue.
                     # Require the same observed HUD text and actual time overlap.
@@ -354,11 +469,17 @@ class ProjectStore:
                     ident = choices[0][1]
                     previous = available.pop(ident)
                     matched += 1
+                    upgrade_reward = reward and previous.get('profile') != warfare_profile
+                    if upgrade_reward:
+                        if 'headshot' in previous['event_types']:
+                            payload['event_types'] = ['headshot']
+                        if previous.get('classification') == 'npc':
+                            payload.update(classification='npc', included=False)
                     if keep_existing:
                         new_classification = (previous.get('classification') == 'unknown' and
                                               payload.get('classification') == 'npc')
                         if (previous.get('state') == 'rejected' or payload.get('state') != 'confirmed' or
-                                previous.get('state') == 'confirmed' and not new_classification):
+                                previous.get('state') == 'confirmed' and not (new_classification or upgrade_reward)):
                             continue
                         begin, end = min(begin, previous['time_us']), max(end, previous['end_us'])
                 elif keep_existing and choices:
@@ -386,6 +507,13 @@ class ProjectStore:
                                          'removed': 0 if keep_existing else len(available),
                                          'new_unselected': added if current['selection_explicit'] else 0,
                                          'selection_required': bool(added and current['selection_explicit'])}
+            if not keep_existing:
+                detected = [self._marker(row) for row in db.execute(
+                    'SELECT * FROM markers WHERE session_id=?', (session_id,))]
+                details['rescan_summary']['feedback'] = _feedback_score(feedback, detected)
+            if learned_terms is not None:
+                details['reward_vocabulary'] = {'terms': learned_terms, 'signature': asset['signature']}
+                details['rescan_summary']['learned_terms'] = sorted(learned_terms)
             db.execute('UPDATE sessions SET updated_at=?,details_json=? WHERE id=?', (_now(), _json(details), session_id))
             return self._snapshot(db, session_id)
 

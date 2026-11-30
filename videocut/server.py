@@ -418,14 +418,14 @@ def handler_for(app):
             elif route == '/api/recording/add-marker':
                 if app.recording_busy:
                     raise ValueError('录制中请使用实时标记按钮。')
-                session = app.recording.store.get_session(data.get('session_id'))
-                if session['state'] != 'ready':
-                    raise ValueError('请先恢复或完成录像。')
-                position = float(data.get('time', -1))
-                if not 0 <= position < session['source']['metadata']['duration']:
-                    raise ValueError('标记时间必须位于录像内。')
-                self.json(app.recording.store.upsert_marker(session['id'], {'time': position, 'end': position,
-                    'source': 'manual', 'state': 'confirmed', 'event_types': ['other'], 'confidence': 1., 'reason': '录后手动标记'}))
+                self.json(app.recording.store.add_review_marker(
+                    data.get('session_id'), data.get('time', -1), feedback=data.get('feedback'),
+                    event_type=data.get('event_type', 'other')))
+            elif route == '/api/recording/remove-feedback':
+                if app.recording_busy:
+                    raise ValueError('请停止录制后整理漏标样本。')
+                self.json(app.recording_project_view(app.recording.store.remove_feedback(
+                    data.get('session_id'), data.get('marker_id'))))
             elif route in ('/api/recording/preview', '/api/recording/recover', '/api/recording/rescan'):
                 session = app.recording.store.get_session(data.get('session_id'))
                 kind = 'recording_' + route.rsplit('/', 1)[-1]

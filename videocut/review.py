@@ -12,6 +12,20 @@ def review_signature(video, profile, threshold):
     path = Path(video).resolve()
     stat = path.stat()
     payload = [str(path), stat.st_size, stat.st_mtime_ns, profile, float(threshold)]
+    # Manual template images can also be replaced directly, without a new JSON revision.
+    if profile.get('templates') or 'roi' in profile:
+        from . import detect
+        files = sorted({name for item in detect.profile_templates(profile) if item.get('enabled', True)
+                        for name in (item.get('image'), item.get('mask')) if name})
+        for name in files:
+            if not isinstance(name, str) or Path(name).name != name:
+                raise ValueError('模板文件名无效。')
+            template = detect.PROFILES / profile['id'] / name
+            try:
+                with template.open('rb') as stream:
+                    payload.append((name, hashlib.file_digest(stream, 'sha256').hexdigest()))
+            except FileNotFoundError:
+                payload.append((name, None))
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
 
 

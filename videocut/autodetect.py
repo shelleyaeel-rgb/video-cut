@@ -7,6 +7,8 @@ coordinates or user calibration are used to find notifications.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 import importlib.util
 import math
 import re
@@ -108,21 +110,24 @@ def _icon_score(frame, box):
     if right <= left or bottom <= top:
         return 0.
     crop = frame[top:bottom, left:right]
-    low, high = crop.min(axis=2), crop.max(axis=2)
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    blue, green, red = cv2.split(crop)
+    low = cv2.min(cv2.min(blue, green), red)
     gold = ((hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 38) &
             (hsv[:, :, 1] >= 90) & (hsv[:, :, 2] >= 170))
-    white = (((low >= 155) & ((high.astype(np.int16)-low) <= 75)) | gold).astype(np.uint8)
+    white = (((low >= 155) & (hsv[:, :, 2]-low <= 75)) | gold).astype(np.uint8)
     # One-pixel compression gaps should not split a notification glyph.
     white = cv2.morphologyEx(white, cv2.MORPH_CLOSE, np.ones((2, 2), np.uint8))
-    count, _, stats, centers = cv2.connectedComponentsWithStats(white, 8)
+    _, _, stats, centers = cv2.connectedComponentsWithStats(white, 8)
+    widths, heights, areas = stats[1:, 2:].T
+    eligible = ((widths >= .65*height) & (widths <= 4*height) &
+                (heights >= .28*height) & (heights <= 2*height) &
+                (areas >= .09*height*height) & (areas <= 4*height*height))
     best = 0.
-    for idx in range(1, count):
+    for idx in np.flatnonzero(eligible) + 1:
         _, _, width, ch, area = stats[idx]
         cx, cy = centers[idx]
-        if not (.65*height <= width <= 4*height and .28*height <= ch <= 2*height):
-            continue
-        if not (.09*height*height <= area <= 4*height*height and .8 <= width/max(ch, 1) <= 5):
+        if not .8 <= width/ch <= 5:
             continue
         if not x0-.5*height <= left+cx <= x1+.5*height:
             continue
@@ -288,6 +293,28 @@ class EventTracker:
         return sorted(self.events, key=lambda event: event['time'])
 
 
+class _ScanOCR:
+    """Bounded OCR results for identical pixels, limited to one offline scan."""
+    def __init__(self, engine):
+        self.engine = engine
+        self.recent = OrderedDict()
+        self.reused = 0
+
+    def __call__(self, image, *, use_cls, use_rec=True):
+        # A stable HUD/text crop can repeat even while the surroundings change.
+        # Keep the small OCR result, never the underlying full-size frame.
+        key = (image.shape, use_cls, use_rec, hashlib.sha256(np.ascontiguousarray(image)).digest())
+        if key in self.recent:
+            self.recent.move_to_end(key)
+            self.reused += 1
+            return self.recent[key]
+        result = self.engine(image, use_cls=use_cls, use_rec=use_rec)
+        self.recent[key] = result
+        if len(self.recent) > 64:
+            self.recent.popitem(last=False)
+        return result
+
+
 def _read_ocr(engine, image, ctx):
     ctx.check()
     height, width = image.shape[:2]
@@ -346,11 +373,11 @@ def detect_auto_events(video, ctx=None, *, start=0., duration=None, progress=(5,
         raise ValueError('所选文件没有视频画面。')
     scan_duration = min(duration, meta['duration']-start) if duration is not None else meta['duration']-start
     ctx.update('自动识别击倒 / 击败', progress[0], '加载本地中文模型，无需框选提示区域')
-    engine = _engine(ctx)
+    engine = _ScanOCR(_engine(ctx))
     # Preserve 1080p notification glyphs. Larger recordings are uniformly scaled.
     scale = min(1., 1920 / max(meta['width'], meta['height']))
     width, height = max(2, round(meta['width']*scale)), max(2, round(meta['height']*scale))
-    args = ffmpeg_args()
+    args = ffmpeg_args() + ['-xerror']
     if start:
         args += ['-ss', str(start)]
     args += ['-i', video, '-t', str(scan_duration), '-frames:v', str(math.ceil(scan_duration*SCAN_FPS)),
@@ -406,11 +433,13 @@ def detect_auto_events(video, ctx=None, *, start=0., duration=None, progress=(5,
                 last_update = now
         child.process.wait(timeout=15)
         child.check_result()
+    if not frame_count or frame_count < math.floor(scan_duration * SCAN_FPS + 1e-6):
+        raise ValueError('原片未完整解码，自动识别已中止。')
     events = tracker.finish()
     ctx.record('detection_complete', mode='delta_auto', backend='rapidocr-onnxruntime',
                frames=frame_count, candidate_count=len(events), start=start, duration=scan_duration,
                scan_fps=SCAN_FPS, discovery_fps=SCAN_FPS/DISCOVERY_STRIDE,
-               global_ocr_count=global_count, local_ocr_count=local_count,
+               global_ocr_count=global_count, local_ocr_count=local_count, reused_ocr_count=engine.reused,
                rejected_static_count=tracker.rejected_static, evidence_size=[width, height])
     ctx.update('自动识别击倒 / 击败', progress[1], f'扫描完成，找到 {len(events)} 个候选事件')
     return events

@@ -159,6 +159,8 @@ class ScanContractTests(unittest.TestCase):
 
     def test_streaming_scan_preserves_source_time_and_continues_global_discovery(self):
         frame = prompt_frame()
+        changed_frame = frame.copy()
+        changed_frame[0, 0] = 1
         ocr_sizes, commands, records = [], [], []
 
         def engine(image, **kwargs):
@@ -168,7 +170,7 @@ class ScanContractTests(unittest.TestCase):
             return ([row()] if image.shape == frame.shape else None), None
 
         class FakeProcess:
-            stdout = io.BytesIO(frame.tobytes()*4)
+            stdout = io.BytesIO(frame.tobytes()*3 + changed_frame.tobytes()*3)
             @staticmethod
             def wait(timeout):
                 return 0
@@ -190,15 +192,24 @@ class ScanContractTests(unittest.TestCase):
                 patch('videocut.autodetect._engine', return_value=engine), \
                 patch('videocut.autodetect.ffmpeg_args', return_value=['ffmpeg']), \
                 patch('videocut.autodetect.LoggedProcess', FakeLoggedProcess):
-            events = detect_auto_events('sample.mp4', ctx, start=5, duration=1)
+            events = detect_auto_events('sample.mp4', ctx, start=5, duration=1.5)
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]['time'], 5)
-        self.assertEqual(events[0]['end'], 5.5)
+        self.assertEqual(events[0]['end'], 6)
         self.assertEqual(ocr_sizes.count((600, 800)), 2)
         self.assertTrue(any(size != (600, 800) for size in ocr_sizes))
         self.assertIn('-ss', commands[0])
         self.assertNotIn('crop=', ' '.join(map(str, commands[0])))
-        self.assertTrue(any(fields.get('global_ocr_count') == 2 for _, fields in records))
+        self.assertTrue(any(fields.get('global_ocr_count') == 3 and fields.get('reused_ocr_count', 0) > 0
+                            for _, fields in records))
+
+    def test_clean_early_eof_is_not_reported_as_a_complete_scan(self):
+        with patch('videocut.autodetect.probe', return_value={'duration': 20, 'width': 8, 'height': 8}), \
+                patch('videocut.autodetect._engine', return_value=lambda *a, **kw: ([], None)), \
+                patch('videocut.autodetect.LoggedProcess') as decoder:
+            decoder.return_value.__enter__.return_value.process.stdout = io.BytesIO(bytes(8*8*3))
+            with self.assertRaisesRegex(ValueError, '原片未完整解码'):
+                detect_auto_events('sample.mp4', start=5, duration=2)
 
 
 if __name__ == '__main__':

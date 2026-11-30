@@ -25,7 +25,7 @@ def validate_profile_test(spec):
     return cfg
 
 
-def test_profile(spec, ctx=None):
+def test_profile(spec, ctx=None, *, cache=None):
     ctx = ctx or Context()
     started = time.perf_counter()
     cfg = validate_profile_test(spec)
@@ -40,19 +40,28 @@ def test_profile(spec, ctx=None):
         raise ValueError('测试起点已到录像末尾，请向前调整。')
     remaining = meta['duration']-cfg['start']
     duration = min(cfg['duration'], remaining) if cfg['duration'] else remaining
-    events = detect_events(cfg['video'], cfg['profile'], ctx, cfg['threshold'],
-                           start=cfg['start'], duration=duration, progress=(5, 98))
+    full_scan = cfg['start'] == 0 and duration >= meta['duration']
+    events = cache.read(cfg['video'], signature) if full_scan and cache is not None else None
+    cache_hit = events is not None
+    if cache_hit:
+        ctx.update('复用整段扫描结果', 98, f'已识别 {len(events)} 个候选事件')
+    else:
+        events = detect_events(cfg['video'], cfg['profile'], ctx, cfg['threshold'],
+                               start=cfg['start'], duration=duration, progress=(5, 98))
     if signature != review_signature(cfg['video'], cfg['profile'], cfg['threshold']):
-        raise ValueError('录像在扫描期间发生变化，请等待录制或复制完成后重新扫描。')
+        raise ValueError('录像或检测配置在扫描期间发生变化，请重新扫描。')
     result = {
         'video': str(cfg['video']), 'profile': cfg['profile']['id'],
         'profile_name': cfg['profile']['name'], 'threshold': cfg['threshold'],
         'start': cfg['start'], 'duration': duration, 'requested_duration': cfg['duration'],
-        'full_scan': cfg['start'] == 0 and duration >= meta['duration'],
+        'full_scan': full_scan, 'cache_hit': cache_hit,
         'source_duration': meta['duration'], 'detector': cfg['profile'].get('kind'),
         'events': events, 'elapsed_seconds': round(time.perf_counter()-started, 2),
         'review_signature': signature,
     }
     ctx.update('配置测试完成', 100, f'找到 {len(events)} 个候选事件')
+    if full_scan and cache is not None and not cache_hit:
+        ctx.check()
+        cache.write(cfg['video'], signature, events, ctx)
     ctx.record('profile_test_complete', **result)
     return result

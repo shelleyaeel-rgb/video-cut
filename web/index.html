@@ -24,8 +24,9 @@
         <label for="capture-music">背景音乐 <span class="optional">可选</span></label><div class="file-row"><input id="capture-music" type="text" placeholder="留空使用录像原声" autocomplete="off"><button id="pick-capture-music" type="button" class="secondary">选择音乐</button></div>
         <div class="montage-options">
           <div><label for="capture-target">目标时长 / 秒</label><input id="capture-target" type="number" min="5" max="120" value="90" required></div>
-          <div><label for="capture-color-filter">滤镜</label><select id="capture-color-filter"><option value="original">原色</option><option value="contrast">对比增强</option></select></div>
           <div><label for="capture-effect-preset">剪辑方案</label><select id="capture-effect-preset"><option value="fast_finish">微加速 · 尾杀慢放</option><option value="light">轻量卡点</option><option value="impact">击杀冲击</option><option value="fight_story">交火慢镜 · 单场最长 37 秒</option><option value="none">干净剪辑</option></select><button id="save-capture-default" type="button" class="text-button">设为默认方案</button></div>
+          <div><label for="capture-color-filter">滤镜</label><select id="capture-color-filter"><option value="original">原色</option><option value="contrast">对比增强</option></select></div>
+          <div><label for="capture-motion-blur">运动模糊</label><select id="capture-motion-blur"><option value="off">关闭</option><option value="light">轻</option><option value="medium">中</option><option value="strong">强</option></select></div>
         </div>
         <p id="capture-fast-finish-hint" class="hint">交火按 1.15 倍速播放，最后一击后转为慢镜。剪辑跟随交火时间，配乐按原速播放。</p>
       </details>
@@ -67,6 +68,7 @@
     <div class="panel-title"><span class="step">01</span><h2>选择素材</h2></div>
     <label for="video">游戏录像</label><div class="file-row"><input id="video" type="text" placeholder="粘贴录像路径，或点击选择" autocomplete="off"><button id="pick-video" class="secondary" type="button">选择</button></div>
     <div id="video-info" class="hint">支持 MP4、MKV，原片保留不变。</div>
+    <button id="use-recording-markers" type="button" class="secondary" hidden>使用已有录制标记</button>
     <label for="music">背景音乐 <span class="optional">可选</span></label><div class="file-row"><input id="music" type="text" placeholder="留空保留原声" autocomplete="off" aria-describedby="music-info"><button id="pick-music" class="secondary" type="button">选择</button></div>
     <div class="music-options"><span id="music-info" class="hint">未添加 BGM，保留录像原声。</span><button id="clear-music" class="text-button" type="button" disabled>清空</button></div>
     <div class="divider"></div>
@@ -76,6 +78,7 @@
     <label for="effect-preset">剪辑方案</label><select id="effect-preset"><option value="fast_finish">微加速 · 尾杀慢放</option><option value="light">轻量卡点</option><option value="impact">击杀冲击</option><option value="fight_story">交火慢镜 · 单场最长 37 秒</option><option value="none">干净剪辑</option></select><button id="save-edit-default" type="button" class="text-button">设为默认方案</button>
     <p id="edit-fast-finish-hint" class="hint">交火按 1.15 倍速播放，最后一击后转为慢镜。剪辑跟随交火时间，配乐按原速播放。</p>
     <label for="color-filter">滤镜</label><select id="color-filter"><option value="original">原色</option><option value="contrast">对比增强</option></select>
+    <label for="motion-blur">运动模糊</label><select id="motion-blur"><option value="off">关闭</option><option value="light">轻</option><option value="medium">中</option><option value="strong">强</option></select>
     <div id="effect-strength-settings" hidden><label for="strength">特效强度 <output id="strength-value">适中</output></label><input id="strength" type="range" min="0" max="1" step="0.1" value="0.5"><div class="range-labels"><span>原片</span><span>放大 · 闪光 · 效果音</span></div></div>
     <details class="advanced settings-details"><summary>声音与导出设置</summary>
       <label for="music-start">音乐起点 / 秒</label><input type="number" id="music-start" min="0" step="0.1" value="0" disabled>

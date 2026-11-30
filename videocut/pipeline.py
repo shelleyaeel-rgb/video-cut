@@ -12,8 +12,9 @@ from .audio import mix_and_mux, prepare_audio, validate_modes, validate_tracks
 from .detect import AUTO_PROFILE_ID, detect_events, get_profile, select_events
 from .edit import music_peaks, plan_clips, plan_collection, unique_effect_events, write_impacts
 from .media import ROOT, Cancelled, Context, ffmpeg_args, local_file, probe, run
-from .preferences import DEFAULT_EFFECT_PRESET, EFFECT_PRESETS
+from .preferences import DEFAULT_EFFECT_PRESET, EFFECT_PRESETS, MOTION_BLUR_LEVELS
 from .review import review_exclusions, review_signature
+from .scan_cache import FullScanCache
 from .timeline import RecordingSource
 
 
@@ -37,6 +38,13 @@ def visual_preset(spec):
     return preset, color_filter
 
 
+def motion_blur_level(spec):
+    level = spec.get('motion_blur', 'off')
+    if level not in MOTION_BLUR_LEVELS:
+        raise ValueError('请选择可用的运动模糊强度。')
+    return level
+
+
 def validate(spec):
     preset, color_filter = visual_preset(spec)
     if preset is None and 'strength' not in spec:
@@ -56,6 +64,7 @@ def validate(spec):
         'strength': finite_number(spec, 'strength', .5, 0, 1),
         'effect_preset': preset,
         'color_filter': color_filter,
+        'motion_blur': motion_blur_level(spec),
         'threshold': finite_number(spec, 'threshold', .82, .5, .99),
         'audio_track': int(finite_number(spec, 'audio_track', 0, 0, 63)),
         'encoder': 'nvenc' if spec.get('encoder') == 'nvenc' else 'cpu',
@@ -95,6 +104,19 @@ def _standard_filters(cfg, clip, ow, oh):
     return filters
 
 
+def motion_blur_filter(level, source_fps, playback_rate):
+    # Blend native frames before 30 fps sampling. Static pixels retain their
+    # value and fast recordings contribute more samples to the same exposure.
+    exposure, history = {'light': (1/60, .18), 'medium': (1/30, .32), 'strong': (1/20, .48)}[level]
+    samples = max(1, min(7, round((source_fps or 30) * playback_rate * exposure)))
+    weight_step = history / sum(range(1, samples+1))
+    weights = [i * weight_step for i in range(1, samples+1)] + [1-history]
+    # tmix reads weights from the oldest frame to the current frame. Each
+    # clip starts its own history, so separate firefights cannot bleed together.
+    values = ' '.join(f'{weight:.6f}' for weight in weights)
+    return f"tmix=frames={len(weights)}:weights='{values}'"
+
+
 def render_clip(cfg, meta, clip, dest, encoder, ctx):
     width, height = meta['width'], meta['height']
     ratio = min(1920/width, 1080/height, 1.)
@@ -105,6 +127,9 @@ def render_clip(cfg, meta, clip, dest, encoder, ctx):
                                 accent_hits=cfg['effect_preset'] == 'fight_story')
     else:
         filters = _standard_filters(cfg, clip, ow, oh)
+    level = cfg.get('motion_blur', 'off')
+    if level != 'off':
+        filters.insert(0, motion_blur_filter(level, meta.get('source_fps'), clip.get('playback_rate', 1.)))
     args = ffmpeg_args() + ['-ss', str(clip['start']), '-i', cfg['video'],
                             '-map', '0:v:0', '-an', '-vf', ','.join(filters), '-t', str(clip['duration'])]
     args += encoding_args(encoder) + ['-video_track_timescale', '15360', '-movflags', '+faststart', dest]
@@ -122,12 +147,25 @@ def detection_candidates(cfg, ctx, cache=None, *, recording_source=None):
         ctx.record('recording_markers_reused', session_id=recording_source.session_id,
                    project_revision=recording_source.project_revision, candidate_count=len(events))
         return events
-    if (cache and cache.get('full_scan') and
-            cache.get('review_signature') == review_signature(cfg['video'], cfg['profile'], cfg['threshold'])):
-        ctx.update('复用整段扫描结果', 47, f"已识别 {len(cache['events'])} 个候选事件")
-        ctx.record('detection_reused', candidate_count=len(cache['events']))
-        return deepcopy(cache['events'])
-    return detect_events(cfg['video'], cfg['profile'], ctx, cfg['threshold'])
+    if cache is None:
+        return detect_events(cfg['video'], cfg['profile'], ctx, cfg['threshold'])
+    signature = review_signature(cfg['video'], cfg['profile'], cfg['threshold'])
+    if isinstance(cache, FullScanCache):
+        events = cache.read(cfg['video'], signature)
+    else:
+        events = deepcopy(cache['events']) if cache.get('full_scan') and cache.get('review_signature') == signature else None
+    reused = events is not None
+    if reused:
+        ctx.update('复用整段扫描结果', 47, f"已识别 {len(events)} 个候选事件")
+        ctx.record('detection_reused', candidate_count=len(events))
+    else:
+        events = detect_events(cfg['video'], cfg['profile'], ctx, cfg['threshold'])
+    if signature != review_signature(cfg['video'], cfg['profile'], cfg['threshold']):
+        raise ValueError('录像或检测配置在扫描期间发生变化，请重新扫描。')
+    if isinstance(cache, FullScanCache) and not reused:
+        ctx.check()
+        cache.write(cfg['video'], signature, events, ctx)
+    return events
 
 
 def generate(spec, ctx=None, ident=None, *, detection_cache=None, recording_source=None):
@@ -144,7 +182,7 @@ def generate(spec, ctx=None, ident=None, *, detection_cache=None, recording_sour
         collection = recording_source.mode == 'collection'
         if collection:
             spec.pop('effect_preset', None)
-            spec.update(music='', target=90, strength=0, color_filter='original', game_volume=1,
+            spec.update(music='', target=90, strength=0, color_filter='original', motion_blur='off', game_volume=1,
                         voice_mode='keep', music_voice_mode='keep')
     cfg = validate(spec)
     ctx.record('settings', settings=cfg)

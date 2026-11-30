@@ -208,15 +208,18 @@ class CoreTests(unittest.TestCase):
 
 
 class RescanTests(unittest.TestCase):
-    def scan_timestamps(self, timestamps, duration):
+    def scan_timestamps(self, timestamps, duration, *, expected_retrievals=None, readable=True):
         frame = np.zeros((720, 1280, 3), np.uint8)
         with patch('videocut.realtime.cv2.VideoCapture') as factory, \
                 patch('videocut.realtime.gate_score', return_value=0):
             capture = factory.return_value
-            capture.read.side_effect = [(True, frame)] * len(timestamps) + [(False, None)]
+            capture.grab.side_effect = [True] * len(timestamps) + [False]
+            capture.retrieve.return_value = (readable, frame if readable else None)
             capture.get.side_effect = [t * 1000 for t in timestamps]
             report = rescan_file('fixture.mkv', [(0., duration)], duration=duration)
             capture.release.assert_called_once()
+            if expected_retrievals is not None:
+                self.assertEqual(capture.retrieve.call_count, expected_retrievals)
         return report
 
     def test_missing_video_and_early_end_are_incomplete(self):
@@ -231,6 +234,15 @@ class RescanTests(unittest.TestCase):
     def test_full_range_allows_last_frame_duration_without_requiring_padding_after_eof(self):
         report = self.scan_timestamps([index/10 for index in range(10)], 1.)
         self.assertEqual((report['state'], report['gaps']), ('complete', []))
+
+    def test_fast_source_only_materializes_the_original_15fps_samples(self):
+        result = self.scan_timestamps([i/60 for i in range(60)], 1., expected_retrievals=15)
+        self.assertEqual(result['stats'][0]['frames'], 15)
+        self.assertEqual(result['state'], 'complete')
+
+    def test_unreadable_selected_frame_aborts_the_scan(self):
+        with self.assertRaisesRegex(ValueError, '采样帧读取失败'):
+            self.scan_timestamps([0.], 1., readable=False)
 
 
 class ServiceTests(unittest.TestCase):

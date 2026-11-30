@@ -85,8 +85,13 @@ class RecordingHttpTests(unittest.TestCase):
         self.request('/api/recording/start', {})
         self.assertEqual(self.recorder.start.call_args.args[0]['auto_montage']['effect_preset'], 'impact')
         self.assertEqual(self.app.with_default_preset({'target': 20})['effect_preset'], 'impact')
-        self.assertEqual(self.app.with_default_preset({'strength': .9}), {'strength': .9})
-        self.assertEqual(self.app.with_default_preset({'effect_preset': 'none'}), {'effect_preset': 'none'})
+        self.assertEqual(self.app.with_default_preset({'strength': .9}), {'strength': .9, 'motion_blur': 'off'})
+        self.assertEqual(self.request('/api/preferences', {'motion-blur': 'medium'})[0], 200)
+        self.assertEqual(self.request('/api/preferences', {'motion-blur': 'unknown'})[0], 400)
+        self.app.preferences = Preferences(prefs)
+        self.assertEqual(self.app.with_default_preset({'effect_preset': 'none'}), {'effect_preset': 'none', 'motion_blur': 'medium'})
+        self.request('/api/recording/start', {'auto_montage': {'motion_blur': 'strong'}})
+        self.assertEqual(self.recorder.start.call_args.args[0]['auto_montage']['motion_blur'], 'strong')
         self.request('/api/recording/start', {'auto_montage': False})
         self.assertIs(self.recorder.start.call_args.args[0]['auto_montage'], False)
 
@@ -102,6 +107,14 @@ class RecordingHttpTests(unittest.TestCase):
         self.source.unlink()
         _, project = self.request('/api/recording/project?id='+ident)
         self.assertNotIn('media_id', project['auto_montage'])
+
+    def test_import_offers_existing_markers_only_for_the_sealed_source(self):
+        with patch('videocut.server.probe', return_value={'width': 1920}):
+            status, result = self.request('/api/probe', {'path': str(self.source)})
+            self.assertEqual(status, 200)
+            self.assertEqual(result['recording_project'], {'id': self.session['id'], 'marker_count': 1})
+            self.source.write_bytes(b'a different recording at the same location')
+            self.assertIsNone(self.request('/api/probe', {'path': str(self.source)})[1]['recording_project'])
 
     def test_export_uses_store_snapshot_and_ignores_browser_events_and_video(self):
         output = self.root / 'export.mp4'

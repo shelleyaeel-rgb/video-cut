@@ -430,7 +430,7 @@ def detect_events(video, profile, ctx=None, threshold=None, *, start=0., duratio
     filt = f'fps={fps},scale={w}:{h},format=gray,crop={cw}:{ch}:{x}:{y}'
     score_tracks = [[] for _ in templates]
     frames = 0
-    args = ffmpeg_args()
+    args = ffmpeg_args() + ['-xerror']
     if start:
         args += ['-ss', str(start)]
     args += ['-i', video]
@@ -459,6 +459,8 @@ def detect_events(video, profile, ctx=None, threshold=None, *, start=0., duratio
                 ctx.update('识别候选事件', progress[0] + (progress[1]-progress[0]) * min(1, t/scan_duration), f'已扫描 {min(t, scan_duration):.1f} / {scan_duration:.1f} 秒')
         child.process.wait(timeout=15)
         child.check_result()
+    if not frames or frames < math.floor(scan_duration*fps+1e-6):
+        raise RuntimeError('录像在请求的扫描范围结束前停止解码，请检查原片完整性。')
     events = combine_detections(templates, score_tracks, fps, threshold if threshold is not None else profile['threshold'], profile.get('rearm_seconds', .35), profile.get('min_visible_seconds', .12))
     for event in events:
         event['time'] += start

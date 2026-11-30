@@ -31,8 +31,11 @@ def _icon_bottom(image, scale):
     b, g, r = cv2.split(band)
     bright = (np.minimum(np.minimum(b, g), r) >= 192) | ((r >= 218) & (g >= 153) & (b < 117))
     stats = cv2.connectedComponentsWithStats(bright.astype(np.uint8), 8)[2][1:]
+    widths, heights = stats[:, 2:4].T / scale
+    candidates = ((widths >= 16) & (widths <= 27) & (heights >= 12) & (heights <= 20)) | (
+                  (widths >= 10) & (widths <= 21) & (heights >= 7) & (heights <= 14))
     tops, jaws = [], []
-    for x, y, w, h, area in stats:
+    for x, y, w, h, area in stats[candidates]:
         x, y, w, h = (float(v) / scale for v in (x, y, w, h))
         density = area / (w * h * scale * scale)
         if 16 <= w <= 27 and 12 <= h <= 20 and .48 <= density <= .84:

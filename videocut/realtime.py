@@ -65,38 +65,44 @@ def prepare_sample(frame, meta=None):
 
 def gate_score(image):
     """Cheap permissive white/gold glyph gate, not an event classifier."""
-    low, high = image.min(axis=2), image.max(axis=2)
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    blue, green, red = cv2.split(image)
+    low = cv2.min(cv2.min(blue, green), red)
     gold = ((hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 38) &
             (hsv[:, :, 1] >= 75) & (hsv[:, :, 2] >= 150))
-    neutral = high.astype(np.int16)-low
+    # HSV value is the largest BGR channel. The difference fits in uint8.
+    neutral = hsv[:, :, 2]-low
     mask = (((low >= 145) & (neutral <= 80)) | gold).astype(np.uint8)
-    if np.count_nonzero(mask) > mask.size / 2:
+    bright_pixels = cv2.countNonZero(mask)
+    if bright_pixels > mask.size / 2:
         # Sunlit grass and sand can join glyphs into a single gold component.
         # In a bright crop, isolate the brighter whites and saturated HUD gold.
         gold &= (hsv[:, :, 0] <= 29) & (hsv[:, :, 1] >= 110) & (hsv[:, :, 2] >= 215)
         mask = (((low >= 185) & (neutral <= 32)) | gold).astype(np.uint8)
+        bright_pixels = cv2.countNonZero(mask)
     scale = image.shape[0] / (1080 * (ROI[3]-ROI[1]))
     # Both the notification's fixed text band and its central icon must contain
     # small glyphs. Bright gun edges elsewhere in the crop are not enough.
     height, width = image.shape[:2]
     text_mask = mask[round(height*.57):round(height*.94), round(width*.15):round(width*.83)]
     icon_mask = mask[round(height*.33):round(height*.78), round(width*.38):round(width*.59)]
-    _, _, stats, _ = cv2.connectedComponentsWithStats(text_mask, 8)
-    glyphs = [row for row in stats[1:] if
-              2*scale <= row[2] <= 90*scale and 3*scale <= row[3] <= 60*scale
-              and 6*scale*scale <= row[4] <= 2000*scale*scale]
-    if len(glyphs) < 3:
+    text = cv2.connectedComponentsWithStats(text_mask, 8)[2][1:]
+    w, h, area = text[:, 2:].T
+    glyphs = np.count_nonzero((w >= 2*scale) & (w <= 90*scale) &
+                              (h >= 3*scale) & (h <= 60*scale) &
+                              (area >= 6*scale*scale) & (area <= 2000*scale*scale))
+    if glyphs < 3:
         return 0.
-    _, _, icons, _ = cv2.connectedComponentsWithStats(icon_mask, 8)
-    if not any(7*scale <= row[2] <= 85*scale and 5*scale <= row[3] <= 60*scale
-               and 24*scale*scale <= row[4] <= 2200*scale*scale for row in icons[1:]):
+    icons = cv2.connectedComponentsWithStats(icon_mask, 8)[2][1:]
+    w, h, area = icons[:, 2:].T
+    if not np.any((w >= 7*scale) & (w <= 85*scale) & (h >= 5*scale) & (h <= 60*scale) &
+                  (area >= 24*scale*scale) & (area <= 2200*scale*scale)):
         return 0.
     # A near-white loading/flash frame is not useful OCR evidence.
-    coverage = float(mask.mean())
+    coverage = bright_pixels / mask.size
     if coverage > .65:
         return 0.
-    return min(1., len(glyphs)/12) * min(1., coverage/.012)
+    return min(1., glyphs/12) * min(1., coverage/.012)
 
 
 def _soldier_name(cue):
@@ -562,8 +568,9 @@ def rescan_file(path, intervals, *, on_marker=None, ctx=None, duration=None, pro
             decoded_pts, repeated_pts = None, 0
             while True:
                 ctx.check()
-                ok, frame = capture.read()
-                if not ok:
+                # Grab every frame for its true source timestamp. Request the
+                # full BGR image only when it lands on the original sample clock.
+                if not capture.grab():
                     break
                 pts = capture.get(cv2.CAP_PROP_POS_MSEC)/1000
                 if not math.isfinite(pts) or pts < 0:
@@ -576,6 +583,9 @@ def rescan_file(path, intervals, *, on_marker=None, ctx=None, duration=None, pro
                     break
                 if pts < next_pts-1e-4:
                     continue
+                ok, frame = capture.retrieve()
+                if not ok:
+                    raise ValueError('录像采样帧读取失败，补查已停止，原有标记不变。')
                 if core.last_pts is None and pts-start > MAX_SAMPLE_GAP:
                     gaps.append({'start': start, 'end': pts, 'reason': 'rescan_late_start'})
                 crop, meta = prepare_sample(frame)

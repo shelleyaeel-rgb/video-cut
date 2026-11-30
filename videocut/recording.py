@@ -6,6 +6,8 @@ lazy, so offline editing remains usable without the capture runtime.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -19,6 +21,7 @@ from .media import Cancelled, Context, ffmpeg_args, local_file, probe, run
 from .paths import DATA_ROOT
 from .preferences import DEFAULT_EFFECT_PRESET
 from .project_store import ProjectStore
+from .timeline import file_signature
 
 
 CAPTURE_STATES = {'starting', 'recording', 'stopping', 'finalizing'}
@@ -31,14 +34,15 @@ def montage_options(value):
         return False
     if not isinstance(value, dict):
         raise ValueError('自动成片预设无效。')
-    from .pipeline import finite_number, visual_preset
+    from .pipeline import finite_number, motion_blur_level, visual_preset
     preset, color = visual_preset(value)
     music = value.get('music', '')
     if not isinstance(music, str):
         raise ValueError('请选择本机音乐文件。')
     return {'music': str(local_file(music, audio=True)) if music.strip() else '',
             'target': finite_number(value, 'target', 90, 5, 120),
-            'effect_preset': preset or DEFAULT_EFFECT_PRESET, 'color_filter': color}
+            'effect_preset': preset or DEFAULT_EFFECT_PRESET, 'color_filter': color,
+            'motion_blur': motion_blur_level(value)}
 
 
 class RecordingLease:
@@ -470,13 +474,16 @@ class RecordingManager:
             if options.get('detect', True):
                 from .realtime import scan_recording
                 try:
-                    vocabulary = self.store.learned_reward_terms()
-                    report = scan_recording(session_source(session), ctx, intervals=ranges if has_live else None,
-                                            learned_terms=vocabulary)
-                    ctx.check()
-                    if report.get('state') != 'complete' or report.get('gaps'):
-                        raise RuntimeError('提示区补查未完整结束。')
-                    self.store.replace_automatic_markers(session_id, report['markers'], keep_existing=True)
+                    if any(m.get('source') != 'manual' for m in session['markers']):
+                        vocabulary = self.store.learned_reward_terms()
+                        report = scan_recording(session_source(session), ctx, intervals=ranges if has_live else None,
+                                                learned_terms=vocabulary)
+                        ctx.check()
+                        if report.get('state') != 'complete' or report.get('gaps'):
+                            raise RuntimeError('提示区补查未完整结束。')
+                        self.store.replace_automatic_markers(session_id, report['markers'], keep_existing=True)
+                    else:
+                        rescan_recording(self.store, session_id, ctx)
                 except Cancelled:
                     raise
                 except Exception as exc:
@@ -598,6 +605,8 @@ def rescan_recording(store, ident, ctx=None):
         raise ValueError('请先停止录制或恢复录像。')
     source = session_source(session)
     signature = session['source']['signature']
+    if file_signature(source) != signature:
+        raise ValueError('原始录制文件已改变，请重新检查录制工程。')
     feedback = [m for m in session['markers'] if m.get('source') == 'manual' and
                 m.get('feedback') == 'missed' and m.get('source_signature') == signature]
     saved = session.get('reward_vocabulary', {})
@@ -607,11 +616,20 @@ def rescan_recording(store, ident, ctx=None):
         ctx.update('从人工漏标核对个人击败经验词', 0)
         learned.update(learn_reward_terms(source, feedback, signature, ctx))
     vocabulary = {**store.learned_reward_terms(exclude_session=ident), **learned}
+    # Bump the version whenever detector rules, sampling or OCR models change.
+    samples = sorted((m['id'], m['time_us'], m['end_us'], m['event_types']) for m in feedback)
+    inputs = ['recording-scan-v1', signature, session['source']['metadata'], vocabulary, samples]
+    scan_key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    ctx.check()
+    if session.get('full_scan_key') == scan_key:
+        current = store.get_session(ident)
+        if current.get('full_scan_key') == scan_key and file_signature(source) == signature:
+            ctx.update('已复用整段扫描结果', 100, '录像和识别设置一致，沿用已核对的标记')
+            return current
     report = scan_recording(source, ctx, learned_terms=vocabulary)
     ctx.check()
     if report.get('state') != 'complete' or report.get('gaps'):
         raise RuntimeError('提示区补查未完整结束，原有标记已保留。')
-    store.replace_automatic_markers(ident, report['markers'], learned_terms=learned,
-                                    expected_feedback=[m['id'] for m in feedback], expected_signature=signature)
-    store.update_session(ident, detection_state=report.get('state', 'complete'))
-    return store.get_session(ident)
+    return store.replace_automatic_markers(ident, report['markers'], learned_terms=learned,
+                                           expected_feedback=[m['id'] for m in feedback],
+                                           expected_signature=signature, full_scan_key=scan_key)

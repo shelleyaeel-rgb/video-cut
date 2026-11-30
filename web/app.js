@@ -5,9 +5,10 @@ let activeJob = null, timer = null, frameImage = null, rect = null, drag = null,
 let audioReady = false;
 let autoDetection = null;
 let recordingBusy = false, recordingMontage = null;
+let importedRecording = null, videoProbeVersion = 0, importRequestPending = false;
 let desktopMode = false, appClosing = false, updateTimer = null;
 let updateState = {state:'idle', supported:false, message:'点击检查更新后才会联网。'};
-const preferenceIds = ['target','strength','game-volume','music-volume','threshold','encoder','voice-mode','music-voice-mode'];
+const preferenceIds = ['target','strength','game-volume','music-volume','threshold','encoder','voice-mode','music-voice-mode','motion-blur'];
 const changedPreferences = new Set();
 let preferenceWrites = Promise.resolve();
 let defaultEffectPreset = 'fast_finish', savingDefaultPreset = false;
@@ -197,14 +198,33 @@ function reviewStatus() {
   const automaticFiltered=testResult?.events.filter(e=>e.classification==='npc').length || 0;
   const retained=Math.max(0,(testResult?.events.length || 0)-automaticFiltered-excludedEvents.size);
   $('review-status').textContent=`候选 ${testResult?.events.length || 0} 个 · 自动过滤 ${automaticFiltered} 个 · 已手动排除 ${excludedEvents.size} 个 · 保留 ${retained} 个。`;
-  $('generation-hint').textContent=testResult?`${testResult.full_scan?'整段':'片段'}扫描找到 ${testResult.events.length} 个候选事件。${testResult.full_scan?'生成时复用扫描结果':'生成时仍会扫描整段录像'}，应用排除记录后按目标时长精选。`:'按目标时长精选镜头。建议先扫描并核对候选事件，也可直接生成。';
+  $('generation-hint').textContent=testResult?`${testResult.full_scan?'整段':'片段'}扫描找到 ${testResult.events.length} 个候选事件。生成时从整段录像的标记中精选，并应用你的排除记录。`:'可以先扫描并核对候选事件，也可直接生成。同一录像和识别设置会复用本机保存的完整扫描。';
+}
+function clearImportedRecording() {
+  videoProbeVersion++;
+  importedRecording = null;
+  $('use-recording-markers').hidden = true;
 }
 async function inspect(kind) {
   if (kind === 'music') musicSettings();
+  if (kind === 'video') clearImportedRecording();
+  const version = videoProbeVersion;
   const path = $(kind).value.trim(); if (!path) return;
-  const meta = await api('/api/probe', {path, audio: kind === 'music'});
-  if ($(kind).value.trim() !== path) return;
+  let meta;
+  try { meta = await api('/api/probe', {path, audio: kind === 'music'}); }
+  catch (error) {
+    if ($(kind).value.trim() !== path || kind === 'video' && version !== videoProbeVersion) return;
+    throw error;
+  }
+  if ($(kind).value.trim() !== path || kind === 'video' && version !== videoProbeVersion) return;
   if (kind === 'video') {
+    const project = meta.recording_project;
+    if (!recordingMontage && project?.id && project.marker_count > 0) {
+      importedRecording = {id:project.id, path};
+      const button = $('use-recording-markers');
+      button.textContent = `使用已有的 ${project.marker_count} 处录制标记`;
+      button.hidden = false;
+    }
     $('video-info').textContent = `${meta.width} × ${meta.height} · ${clock(meta.duration)} · ${meta.audio_tracks.length} 条音轨`;
     $('audio-track').replaceChildren();
     (meta.audio_tracks.length ? meta.audio_tracks : [{index: 0, title: '无原声音轨'}]).forEach(t => $('audio-track').add(new Option(`${t.index+1} · ${t.title}`, t.index)));
@@ -215,7 +235,12 @@ async function inspect(kind) {
 function testFrameControls(busy=!!activeJob) {
   ['test-read-frame','test-prev-frame','test-next-frame','test-frame-time'].forEach(id => $(id).disabled = busy || testFrameBusy || !testResult);
 }
-function setBusy(value) { const locked=value || recordingBusy; ['generate','demo','frame','pick-video','pick-music','video','music','profile','threshold','voice-mode','audio-track','game-audio-track','test-profile','test-near-frame','test-start','test-duration','scan-scope'].forEach(id => $(id).disabled = locked || calibrationBusy); musicSettings(locked); $('cancel').hidden = !value || activeJobKind==='profile_test'; $('test-cancel').hidden = !value || activeJobKind!=='profile_test'; calibrationControls(); templateControls.forEach(node=>node.disabled=locked || calibrationBusy || $('profile').value==='demo'); testFrameControls(locked); renderUpdate(); }
+function setBusy(value) { const locked=value || recordingBusy || importRequestPending; ['generate','demo','frame','pick-video','pick-music','use-recording-markers','video','music','profile','threshold','voice-mode','audio-track','game-audio-track','test-profile','test-near-frame','test-start','test-duration','scan-scope'].forEach(id => $(id).disabled = locked || calibrationBusy); musicSettings(locked); $('cancel').hidden = !value || activeJobKind==='profile_test'; $('test-cancel').hidden = !value || activeJobKind!=='profile_test'; calibrationControls(); templateControls.forEach(node=>node.disabled=locked || calibrationBusy || $('profile').value==='demo'); testFrameControls(locked); renderUpdate(); }
+async function submitImportJob(route, settings) {
+  importRequestPending=true;setBusy(true);
+  try { return await api(route,settings); }
+  finally { importRequestPending=false;setBusy(!!activeJob); }
+}
 function invalidateTest() {
   if(recordingMontage && $('video').value.trim()!==recordingMontage.source.path){recordingMontage=null;if($('recording-montage-note'))$('recording-montage-note').hidden=true;$('profile-test-panel').hidden=false;applyEffectPreset();}
   testResult = null; testFrameVersion++; testFrameBusy = false;
@@ -252,7 +277,7 @@ function renderTestResult(result) {
   const automatic=result.profile==='delta-auto' || autoMode();
   $('test-result').hidden = false; $('test-frame').hidden = true;
   $('test-status').textContent = result.events.length ? `扫描完成，找到 ${result.events.length} 个候选事件。点击事件查看画面。` : automatic?'扫描完成，未找到候选事件。可在已知出现提示的时间查看画面，核对提示是否清晰完整，或切换片段重试。':'扫描完成，未找到候选事件。可查看已知有提示的画面，检查模板、阈值或扫描范围后重试。';
-  $('test-summary').textContent = `${result.profile_name}${automatic?'':` · 阈值 ${result.threshold}`} · 原片 ${clock(result.start)}–${clock(result.start+result.duration)} · 耗时 ${result.elapsed_seconds.toFixed(2)} 秒${result.requested_duration>0 && result.duration < result.requested_duration ? ' · 已按片尾缩短' : ''}`;
+  $('test-summary').textContent = `${result.profile_name}${automatic?'':` · 阈值 ${result.threshold}`} · 原片 ${clock(result.start)}–${clock(result.start+result.duration)}${result.cache_hit?' · 已复用本机扫描结果':''} · 耗时 ${result.elapsed_seconds.toFixed(2)} 秒${result.requested_duration>0 && result.duration < result.requested_duration ? ' · 已按片尾缩短' : ''}`;
   $('test-source').textContent = result.video;
   $('test-events').replaceChildren();
   $('test-events').scrollTop=0;
@@ -312,7 +337,7 @@ async function poll() {
 }
 const taskReference = document.createElement('div');taskReference.className='task-reference';taskReference.id='task-reference';$('progress-area').append(taskReference);
 function startPolling(id, kind=null) {clearTimeout(timer); activeJob=id; activeJobKind=kind; setBusy(true); if(kind){const prefix=kind==='profile_test'?'test-':'';$(prefix+'progress-area').hidden=false;$(prefix+'progress').value=0;$(prefix+'percent').textContent='0%';$(prefix+'stage').textContent='准备中';$(prefix+'detail').textContent='';if(!prefix){taskReference.textContent=`任务编号：${id}`;$('result-badge').textContent='处理中';}} poll();}
-$('demo').addEventListener('click', safe(async () => {const job=await api('/api/demo',{});invalidateTest();startPolling(job.id,'demo');}));
+$('demo').addEventListener('click', safe(async () => {const job=await submitImportJob('/api/demo',{});invalidateTest();startPolling(job.id,'demo');}));
 ['video','music'].forEach(kind => {
   $(`pick-${kind}`).addEventListener('click', safe(async () => { $(`pick-${kind}`).disabled=true; try { const result=await api('/api/pick',{kind}); if(result.path){$(kind).value=result.path; if(kind==='video'){invalidateTest();invalidateMask();} await inspect(kind);} } finally {$(`pick-${kind}`).disabled=!!activeJob;} }));
   $(kind).addEventListener('change',safe(() => inspect(kind)));
@@ -325,7 +350,10 @@ $('profile-destination').addEventListener('change',calibrationControls);
 $('template-role').addEventListener('change',()=>{if($('template-role').value==='trigger' && $('template-type').value==='all')$('template-type').value='kill';calibrationControls();});
 ['mask-mode','mask-cutoff'].forEach(id=>$(id).addEventListener('change',invalidateMask));
 ['video','frame-time'].forEach(id=>$(id).addEventListener('input',invalidateMask));
-['video','threshold','test-start','test-duration'].forEach(id => $(id).addEventListener('input', invalidateTest));
+['video','threshold','test-start','test-duration'].forEach(id => $(id).addEventListener('input', () => {
+  if (id === 'video') clearImportedRecording();
+  invalidateTest();
+}));
 $('voice-mode').addEventListener('change',voiceSettings);
 $('strength').addEventListener('input',() => {$('strength-value').textContent = Number($('strength').value)===0?'关闭':Number($('strength').value)<.4?'轻量':Number($('strength').value)<.8?'适中':'强烈';});
 $('generate').addEventListener('click',safe(async () => {
@@ -343,11 +371,12 @@ $('generate').addEventListener('click',safe(async () => {
       : {signature:testResult.review_signature,excluded:excluded.map(event=>[event.time,event.end])};
   }
   spec.color_filter=$('color-filter').value || 'original';
+  spec.motion_blur=$('motion-blur').value;
   const preset=$('effect-preset').value;
   if(recordingMontage || usesSpeedPreset(preset) || presetStrengths[preset]===Number(spec.strength)) spec.effect_preset=preset;
   const job=recordingMontage
-    ? await api('/api/recording/generate',{session_id:recordingMontage.id,mode:'montage',options:spec})
-    : await api('/api/generate',spec);
+    ? await submitImportJob('/api/recording/generate',{session_id:recordingMontage.id,mode:'montage',options:spec})
+    : await submitImportJob('/api/generate',spec);
   $('result').hidden=true; $('result-video').pause(); $('result-video').hidden=true; $('empty-preview').hidden=false; startPolling(job.id,'generate');
 }));
 $('test-profile').addEventListener('click', safe(async () => {
@@ -360,12 +389,9 @@ $('test-profile').addEventListener('click', safe(async () => {
   };
   const range=$('scan-scope').value==='range';
   const spec={video:$('video').value,profile:$('profile').value,start:range?number('test-start','片段起点',0,86400*365):0,duration:range?number('test-duration','扫描时长',5,60):0,threshold:autoMode() ? .82 : number('threshold','检测阈值',.5,.99)};
-  setBusy(true);
-  try {
-    const job=await api('/api/test-profile',spec);
-    invalidateTest(); $('test-status').textContent='正在扫描提示并整理事件…';
-    startPolling(job.id,'profile_test');
-  } catch(error) {setBusy(false);throw error;}
+  const job=await submitImportJob('/api/test-profile',spec);
+  invalidateTest(); $('test-status').textContent='正在扫描提示并整理事件…';
+  startPolling(job.id,'profile_test');
 }));
 $('test-near-frame').addEventListener('click', safe(() => {
   const time=Number($('frame-time').value);
@@ -533,15 +559,21 @@ for(const [selectId,buttonId] of Object.entries(presetButtons)) {
 async function loadPreferences() {
   const saved = await api('/api/preferences');
   for (const id of preferenceIds) if (saved[id] !== undefined && !changedPreferences.has(id)) $(id).value = String(saved[id]);
+  $('capture-motion-blur').value=$('motion-blur').value;
   defaultEffectPreset=saved['default-effect-preset'] || 'fast_finish';
   restoreDefaultPreset();
   voiceSettings(); musicSettings(); strengthLabel();
 }
-preferenceIds.forEach(id => $(id).addEventListener('change', async () => {
+for (const controlId of [...preferenceIds,'capture-motion-blur']) $(controlId).addEventListener('change', async () => {
+  const id = controlId === 'capture-motion-blur' ? 'motion-blur' : controlId;
+  const value = $(controlId).value;
   changedPreferences.add(id);
+  if (id === 'motion-blur') {
+    $('motion-blur').value = value;
+    $('capture-motion-blur').value = value;
+  }
   if (id === 'voice-mode') voiceSettings();
   if (id === 'strength') strengthLabel();
-  const value = $(id).value;
   try {
     preferenceWrites = preferenceWrites.catch(() => {}).then(() => api('/api/preferences', {[id]: value}));
     await preferenceWrites;
@@ -549,7 +581,7 @@ preferenceIds.forEach(id => $(id).addEventListener('change', async () => {
   } catch (error) {
     $('preferences-status').textContent = `参数未能保存：${error.message}。当前仍可继续操作。`;
   }
-}));
+});
 logStatus();
 voiceSettings();
 musicSettings();

@@ -44,7 +44,7 @@
     const instruction = waiting ? '请切回三角洲。游戏窗口回到前台后会自动开始录制。' : '点「开始录制」后切回三角洲，游戏窗口回到前台后才开始录制。';
     if (!hint.hidden && hint.textContent!==instruction) hint.textContent=instruction;
     $('capture-montage-settings').hidden = !$('capture-auto-montage').checked;
-    ['capture-music','pick-capture-music','capture-target','capture-color-filter','capture-effect-preset'].forEach(id => $(id).disabled=busy || !!activeJob || !$('capture-auto-montage').checked);
+    ['capture-music','pick-capture-music','capture-target','capture-color-filter','capture-effect-preset','capture-motion-blur'].forEach(id => $(id).disabled=busy || !!activeJob || !$('capture-auto-montage').checked);
     refreshDefaultButtons();
     const editable = selected?.state==='ready' && !busy && !activeJob;
     ['save-project-selection','add-project-marker','export-collection','prepare-montage','rescan-recording','project-pre','project-post','project-marker-time','review-position','review-from-time','missed-event-type'].forEach(id=>$(id).disabled=!editable);
@@ -125,7 +125,8 @@
       throw new Error('自动成片目标时长须在 5 至 120 秒之间。');
     }
     return {music:$('capture-music').value.trim(), target,
-      effect_preset:$('capture-effect-preset').value, color_filter:$('capture-color-filter').value};
+      effect_preset:$('capture-effect-preset').value, color_filter:$('capture-color-filter').value,
+      motion_blur:$('capture-motion-blur').value};
   }
 
   function renderMontageResult(montage) {
@@ -380,29 +381,48 @@
   $('recover-recording').addEventListener('click',safe(()=>runProjectJob('/api/recording/recover',{session_id:selected.id},'recover')));
   $('rescan-recording').addEventListener('click',safe(async()=>{await saveChangedSelection();await runProjectJob('/api/recording/rescan',{session_id:selected.id},'rescan');}));
   $('cancel-project-job').addEventListener('click',safe(async()=>{if(projectJob)await api('/api/cancel',{id:projectJob.id});}));
-  $('prepare-montage').addEventListener('click',safe(async()=>{
-    await startingPreferences;
-    await saveSelection();
-    if(recordingMontage?.id!==selected.id) {
+  async function prepareMontage(fromImport=false) {
+    if(!fromImport && recordingMontage?.id!==selected.id) {
       $('effect-preset').value=selected.settings?.effect_preset || defaultEffectPreset;
       if(selected.settings?.effect_preset) changedPresets.add('effect-preset');
       else changedPresets.delete('effect-preset');
     }
     recordingMontage=selected;
     const preset=selected.options?.auto_montage;
-    if (preset && typeof preset==='object') {
+    if (!fromImport && preset && typeof preset==='object') {
       $('music').value=preset.music || '';
       $('target').value=preset.target ?? 90;
       $('color-filter').value=preset.color_filter || 'original';
       $('music-info').textContent=preset.music ? '已载入本次录制的背景音乐。' : '';
       musicSettings();
     }
-    $('video').value=selected.source.path;invalidateTest();await inspect('video');
+    $('video').value=selected.source.path;invalidateTest();
+    if (fromImport) clearImportedRecording();
+    else await inspect('video');
     $('recording-montage-note').hidden=false;$('recording-montage-note').textContent=`使用录制工程的 ${checked.size} 处已选标记，可直接选择音乐和特效，不必重新扫描。`;
     $('profile-test-panel').hidden=true;$('generation-hint').textContent='从已选高光按目标时长精选，并直接读取原片生成混剪。';
     workspace(false);
     applyEffectPreset(true);
     refreshDefaultButtons();
+  }
+  $('prepare-montage').addEventListener('click',safe(async()=>{
+    await startingPreferences;
+    await saveSelection();
+    await prepareMontage();
+  }));
+  $('use-recording-markers').addEventListener('click',safe(async()=>{
+    const match=importedRecording;
+    if (!match || match.path!==$('video').value.trim() || recordingMontage || $('use-recording-markers').disabled) return;
+    pending=true;controls();
+    try {
+      await startingPreferences;
+      if (selected?.state==='ready') await saveChangedSelection();
+      if (selected?.id!==match.id) await loadProject(match.id);
+      if (match!==importedRecording || match.path!==$('video').value.trim() || importRequestPending || activeJob || projectJob || current.busy) return;
+      if (selected?.id!==match.id || selected.state!=='ready') throw new Error('录制工程已变化，请重新选择原片。');
+      if (checked.size) await prepareMontage(true);
+      else workspace(true);
+    } finally {pending=false;controls();}
   }));
 
   async function tick() {

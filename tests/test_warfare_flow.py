@@ -100,6 +100,30 @@ class WarfareScanFlowTests(unittest.TestCase):
             self.assertEqual(scan.call_args.kwargs['learned_terms'], {})
             learn.assert_called_once()
 
+    def test_completed_scan_survives_restart_and_selection_but_rechecks_new_feedback(self):
+        store = self.new_store()
+        project = self.new_project(store, 'cache.mkv')
+        ident = project['id']
+        marker = {'time': 10., 'state': 'confirmed', 'event_types': ['kill']}
+        report = {'state': 'complete', 'gaps': [], 'markers': [marker]}
+        with patch('videocut.realtime.scan_recording', return_value=report) as scan:
+            first = rescan_recording(store, ident)
+            selected = store.update_selection(ident, [])
+            reopened = ProjectStore(store.path)
+            reused = rescan_recording(reopened, ident)
+            self.assertEqual((reused['revision'], reused['selection']), (selected['revision'], []))
+            self.assertEqual(first['markers'], reused['markers'])
+            scan.assert_called_once()
+            reopened.add_review_marker(ident, 10., feedback='missed', event_type='kill')
+            with patch('videocut.reward_learning.learn_reward_terms', return_value={}):
+                reviewed = rescan_recording(reopened, ident)
+            self.assertEqual(scan.call_count, 2)
+            self.assertEqual(reviewed['rescan_summary']['feedback']['matched'], 1)
+            Path(project['source']['path']).write_bytes(b'a different recording')
+            with self.assertRaisesRegex(ValueError, '已改变'):
+                rescan_recording(reopened, ident)
+            self.assertEqual(scan.call_count, 2)
+
     def test_feedback_changed_during_scan_prevents_commit_of_obsolete_markers_and_vocabulary(self):
         for action in ('add', 'withdraw'):
             with self.subTest(action=action):

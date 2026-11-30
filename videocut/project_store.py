@@ -244,6 +244,22 @@ class ProjectStore:
         with self._connect() as db:
             return self._snapshot(db, session_id)
 
+    def find_marked_recording(self, path):
+        """Offer existing markers only for the exact, still-sealed imported file."""
+        source = Path(path).resolve()
+        with self._connect() as db:
+            rows = db.execute('''SELECT s.id, a.signature, COUNT(m.id) AS marker_count
+                FROM assets a JOIN sessions s ON s.id=a.session_id
+                JOIN markers m ON m.session_id=s.id
+                WHERE a.path=? COLLATE NOCASE AND s.state='ready'
+                GROUP BY s.id ORDER BY s.updated_at DESC''', (str(source),)).fetchall()
+        if rows:
+            signature = file_signature(source)
+            for row in rows:
+                if signature == row['signature']:
+                    return {'id': row['id'], 'marker_count': row['marker_count']}
+        return None
+
     def list_sessions(self, limit=50):
         limit = max(1, min(500, int(limit)))
         with self._connect() as db:
@@ -283,6 +299,7 @@ class ProjectStore:
             details = json.loads(self._require(db, session_id)['details_json'])
             # Revalidate this source's vocabulary on its next full rescan.
             details.pop('reward_vocabulary', None)
+            details.pop('full_scan_key', None)
             if 'rescan_summary' in details:
                 details['rescan_summary'].pop('feedback', None)
                 details['rescan_summary'].pop('learned_terms', None)
@@ -324,7 +341,8 @@ class ProjectStore:
                         selected.append(ident)
                     db.execute('UPDATE edits SET selection_json=? WHERE session_id=?', (_json(selected), session_id))
             db.execute('UPDATE edits SET revision=revision+1 WHERE session_id=?', (session_id,))
-            db.execute('UPDATE sessions SET updated_at=? WHERE id=?', (_now(), session_id))
+            db.execute("UPDATE sessions SET updated_at=?,details_json=json_remove(details_json,'$.full_scan_key') WHERE id=?",
+                       (_now(), session_id))
             row = db.execute('SELECT * FROM markers WHERE session_id=? AND id=?', (session_id, ident)).fetchone()
             return self._marker(row)
 
@@ -412,7 +430,7 @@ class ProjectStore:
             return self._snapshot(db, session_id)
 
     def replace_automatic_markers(self, session_id, markers, *, keep_existing=False,
-                                  learned_terms=None, expected_feedback=None, expected_signature=None):
+                                  learned_terms=None, expected_feedback=None, expected_signature=None, full_scan_key=None):
         """Commit a completed rescan, preserving manual markers and review intent.
 
         One-to-one nearby matches of the same event type retain their UUID.
@@ -503,6 +521,9 @@ class ProjectStore:
             db.execute('UPDATE edits SET revision=revision+1,selection_json=? WHERE session_id=?', (selection, session_id))
             details = json.loads(self._require(db, session_id)['details_json'])
             added = sum(row[0] not in old_ids for row in replacements)
+            details.pop('full_scan_key', None)
+            if full_scan_key is not None:
+                details.update(full_scan_key=full_scan_key, detection_state='complete')
             details['rescan_summary'] = {'matched': matched, 'new': added,
                                          'removed': 0 if keep_existing else len(available),
                                          'new_unselected': added if current['selection_explicit'] else 0,
@@ -540,10 +561,10 @@ class ProjectStore:
         context.validate()
         allowed = ('music', 'target', 'music_start', 'strength', 'game_volume', 'music_volume',
                    'audio_track', 'encoder', 'voice_mode', 'music_voice_mode', 'game_audio_track',
-                   'effect_preset', 'color_filter')
+                   'effect_preset', 'color_filter', 'motion_blur')
         spec = {key: settings[key] for key in allowed if key in settings}
         spec.update(video=asset['path'], profile='delta-auto')
         if mode == 'collection':
             spec.update(music='', target=90, strength=0, game_volume=1, voice_mode='keep',
-                        music_voice_mode='keep')
+                        music_voice_mode='keep', motion_blur='off')
         return spec, context

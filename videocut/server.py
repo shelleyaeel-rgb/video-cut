@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import socket
+import sqlite3
 import threading
 import time
 import uuid
@@ -30,6 +31,7 @@ from .detect import list_profiles, save_profile, prepare_template, mask_preview,
 from .media import ROOT, Cancelled, Context, local_file, preview_frame, probe, run, tool_path
 from .pipeline import generate, validate
 from .profile_test import test_profile, validate_profile_test
+from .scan_cache import FullScanCache
 from .paths import RESOURCE_ROOT, worker_command
 from .updater import UpdateManager
 from .preferences import DEFAULT_EFFECT_PRESET, Preferences
@@ -49,7 +51,7 @@ class App:
         self.preferences = Preferences()
         self.desktop = False
         self.request_exit = None
-        self.full_scan_cache = None
+        self.full_scan_cache = FullScanCache()
         self._recording = None
 
     @property
@@ -74,10 +76,13 @@ class App:
             return self.recording.start(options)
 
     def with_default_preset(self, options):
-        if not isinstance(options, dict) or 'effect_preset' in options or 'strength' in options:
+        if not isinstance(options, dict):
             return options
-        preset = self.preferences.get().get('default-effect-preset', DEFAULT_EFFECT_PRESET)
-        return {**options, 'effect_preset': preset}
+        saved = self.preferences.get()
+        defaults = {'motion_blur': saved.get('motion-blur', 'off')}
+        if 'strength' not in options:
+            defaults['effect_preset'] = saved.get('default-effect-preset', DEFAULT_EFFECT_PRESET)
+        return {**defaults, **options}
 
     def recording_project_view(self, project):
         montage = project.get('auto_montage')
@@ -150,7 +155,7 @@ class App:
                         if kind == 'demo':
                             result = make_demo(ctx)
                         elif kind == 'profile_test':
-                            result = test_profile(spec, ctx)
+                            result = test_profile(spec, ctx, cache=self.full_scan_cache)
                         elif kind == 'recording_preview':
                             from .recording import preview_recording
                             session = self.recording.store.get_session(spec['session_id'])
@@ -169,8 +174,6 @@ class App:
                         if kind in ('generate', 'recording_preview'):
                             result['media_id'] = self.register(Path(result['output']))
                         with self.lock:
-                            if kind == 'profile_test' and result.get('full_scan'):
-                                self.full_scan_cache = result
                             job.update(state='complete', progress=100, result=result)
                     except Cancelled as exc:
                         with self.lock:
@@ -461,6 +464,11 @@ def handler_for(app):
             elif route == '/api/probe':
                 path = local_file(data.get('path', ''), data.get('audio', False))
                 result = probe(path)
+                if result.get('width') and not data.get('audio'):
+                    try:
+                        result['recording_project'] = app.recording.store.find_marked_recording(path)
+                    except (OSError, sqlite3.Error) as exc:
+                        logs.failure('runtime', 'recording_project_lookup_failed', exc)
                 result['media_id'] = app.register(path)
                 self.json(result)
             elif route == '/api/frame':

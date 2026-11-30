@@ -360,7 +360,7 @@ class RecordingLifecycleTests(unittest.TestCase):
         result = {'output': str(self.root / 'movie.mp4'), 'duration': 8, 'clips': [{}]}
         with patch('videocut.realtime.scan_recording', side_effect=scan), \
                 patch('videocut.pipeline.generate', return_value=result) as render:
-            ident = manager.start({**OPTIONS, 'auto_montage': {'color_filter': 'contrast'}})['session_id']
+            ident = manager.start({**OPTIONS, 'auto_montage': {'color_filter': 'contrast', 'motion_blur': 'light'}})['session_id']
             self.wait_state(manager, 'recording')
             manager.manual_marker()
             backend.on_sample(None, 5., {})
@@ -376,6 +376,7 @@ class RecordingLifecycleTests(unittest.TestCase):
             render.assert_called_once()
             spec = render.call_args.args[0]
             self.assertEqual((spec['color_filter'], spec['effect_preset']), ('contrast', 'fast_finish'))
+            self.assertEqual(spec['motion_blur'], 'light')
             source = render.call_args.kwargs['recording_source']
             self.assertEqual(len(source.selected_ids), 3)
             session = self.store.get_session(ident)

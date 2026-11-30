@@ -25,6 +25,7 @@ function page({sessions=[project()], status={state:'idle',busy:false}, onRequest
   const defaults = {'voice-mode':'keep','music-voice-mode':'keep','scan-scope':'all',
     'capture-audio':'system','capture-fps':'60','project-pre':'5','project-post':'2',
     'capture-color-filter':'original','capture-effect-preset':'fast_finish','capture-target':'90','color-filter':'original',
+    'capture-motion-blur':'off','motion-blur':'off',
     'target':'90','strength':'.5','game-volume':'.65','music-volume':'.65','threshold':'.82',
     'audio-track':'0','encoder':'cpu','effect-preset':'fast_finish'};
   let nextTimer=0;
@@ -441,6 +442,7 @@ test('montage loads the server original and submits the project ID without clien
   const sent=p.requests.find(item=>item.route==='/api/recording/generate').body;
   assert.equal(sent.session_id,'project-a');assert.equal(sent.mode,'montage');
   assert.equal(sent.options.effect_preset,'fast_finish');
+  assert.equal(sent.options.motion_blur,'off');
   assert.equal(sent.events,undefined);assert.equal(sent.markers,undefined);assert.equal(sent.selected_ids,undefined);
   assert.ok(!p.requests.some(item=>item.route==='/api/test-profile'));
 });
@@ -457,6 +459,57 @@ test('changing the imported path clears the recording montage binding before gen
   assert.equal(imported.video,'C:/other-source.mp4');
   assert.equal(imported.effect_preset,'fast_finish');
   assert.ok(!p.requests.some(item=>item.route==='/api/recording/generate'));
+});
+
+test('an exact import match offers saved markers and preserves edits and the previous project selection',async()=>{
+  const original=project('original'), other=project('other');
+  const meta={...original.source.metadata,recording_project:{id:original.id,marker_count:34}};
+  const p=page({sessions:[original,other],onRequest:(route,body)=>{
+    if(route==='/api/probe' && body.path===original.source.path)return meta;
+    if(route==='/api/recording/generate')return {id:'cut'};
+    if(route==='/api/job?id=cut')return new Promise(()=>{});
+  }});
+  await settle();await p.open(1);p.node('project-pre').value='7';await p.click('show-import');
+  const raw=p.node('video');raw.value=original.source.path;await raw.handlers.change();
+  const button=p.node('use-recording-markers');
+  assert.equal(button.hidden,false);assert.match(button.textContent,/34 处录制标记/);
+  assert.equal(vm.runInContext('recordingMontage',p.context),null);
+  p.node('target').value='22';p.node('music').value='D:/my-music.wav';
+  await p.click(button);
+  assert.equal(button.hidden,true);
+  assert.equal(p.node('profile-test-panel').hidden,true);
+  assert.equal(p.requests.find(r=>r.route==='/api/recording/selection').body.pre,7);
+  await p.click('generate');
+  const request=p.requests.find(r=>r.route==='/api/recording/generate');
+  assert.equal(request.body.session_id,original.id);
+  assert.equal(request.body.options.target,'22');assert.equal(request.body.options.music,'D:/my-music.wav');
+  assert.ok(!p.requests.some(r=>r.route==='/api/test-profile'));
+});
+
+test('stale or failed probes clear the marker shortcut and pending scans lock it',async()=>{
+  const existing=project(), match={...existing.source.metadata,recording_project:{id:existing.id,marker_count:1}};
+  const late=deferred(), scan=deferred();
+  let count=0;
+  const p=page({onRequest:(route,body)=>{
+    if(route==='/api/probe' && body.path===existing.source.path){
+      count++;
+      if(count===1)return late.promise;
+      if(count===3)throw new Error('file moved');
+      return match;
+    }
+    if(route==='/api/test-profile')return scan.promise;
+    if(route==='/api/job?id=scan')return new Promise(()=>{});
+  }});
+  await settle();const raw=p.node('video'), button=p.node('use-recording-markers');
+  raw.value=existing.source.path;const earlier=raw.handlers.change();await settle();
+  raw.value='C:/different.mp4';await raw.handlers.input();await raw.handlers.change();
+  late.resolve(match);await earlier;assert.equal(button.hidden,true);
+  raw.value=existing.source.path;await raw.handlers.change();assert.equal(button.hidden,false);
+  await raw.handlers.change();assert.equal(button.hidden,true);
+  await raw.handlers.change();const start=p.node('test-profile').handlers.click();await settle();
+  assert.equal(button.disabled,true);await p.click(button);
+  assert.equal(vm.runInContext('recordingMontage',p.context),null);
+  scan.resolve({id:'scan'});await start;assert.equal(button.disabled,true);
 });
 
 test('the continuous slow-motion preset reaches both recorded and imported montage exports',async()=>{
@@ -495,12 +548,47 @@ test('starting captures the current montage preset and sends false when automati
     p.node('capture-music').value='D:/音乐/战斗.wav';
     p.node('capture-color-filter').value='contrast';
     p.node('capture-effect-preset').value='impact';
+    p.node('capture-motion-blur').value='medium';await p.node('capture-motion-blur').handlers.change();
     p.node('capture-target').value='28';
     if(!enabled){toggle.checked=false;await toggle.handlers.change();}
+    assert.equal(p.node('capture-motion-blur').disabled,!enabled);
     await p.click('start-recording');
     settings.push(p.requests.find(item=>item.route==='/api/recording/start').body.auto_montage);
   }
-  assert.deepEqual(settings,[{music:'D:/音乐/战斗.wav',color_filter:'contrast',effect_preset:'impact',target:28},false]);
+  assert.deepEqual(settings,[{music:'D:/音乐/战斗.wav',color_filter:'contrast',effect_preset:'impact',motion_blur:'medium',target:28},false]);
+});
+
+test('motion blur shares one saved level across capture, imported footage and older project recuts',async()=>{
+  const preferences={encoder:'cpu'};
+  const sessions=[project('old',{options:{auto_montage:{motion_blur:'light'}}})];
+  const options={preferences,sessions,onRequest:route=>{
+    if(['/api/recording/generate','/api/generate'].includes(route))return {id:'export'};
+    if(route==='/api/job?id=export')return new Promise(()=>{});
+  }};
+  const initial=page(options);await settle();
+  for(const id of ['capture-motion-blur','motion-blur']){
+    const select=markup.match(new RegExp('<select id="'+id+'"[^>]*>([\\s\\S]*?)</select>'));
+    assert.deepEqual([...select[1].matchAll(/value="([^"]+)"/g)].map(match=>match[1]),['off','light','medium','strong']);
+    assert.equal(initial.node(id).value,'off');
+  }
+  initial.node('capture-motion-blur').value='strong';
+  await initial.node('capture-motion-blur').handlers.change();
+  assert.equal(initial.node('motion-blur').value,'strong');
+  assert.deepEqual(preferences,{encoder:'cpu','motion-blur':'strong'});
+  for(const recording of [true,false]){
+    const p=page(options);await settle();
+    if(recording){await p.open();await p.click('prepare-montage');}
+    else p.node('video').value='C:/other.mp4';
+    const edit=p.node('motion-blur');
+    assert.equal(edit.value,preferences['motion-blur']);
+    edit.value=recording?'medium':'light';await edit.handlers.change();
+    assert.equal(p.node('capture-motion-blur').value,edit.value);
+    await p.click('generate');
+    const route=recording?'/api/recording/generate':'/api/generate';
+    const body=p.requests.find(item=>item.route===route).body;
+    assert.equal((recording?body.options:body).motion_blur,edit.value);
+    assert.equal(preferences['motion-blur'],edit.value);
+  }
 });
 
 test('a refresh during processing displays server progress and opens the finished film when ready',async()=>{

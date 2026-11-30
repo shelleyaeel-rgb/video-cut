@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import uuid
+from fractions import Fraction
 from pathlib import Path
 from . import logs
 from .paths import DATA_ROOT, RESOURCE_ROOT
@@ -193,7 +194,11 @@ def probe(path, ctx=None):
     if duration <= 0:
         raise ValueError('无法读取有效媒体时长。')
     video = videos[0] if videos else {}
-    return {'duration': duration, 'width': video.get('width', 0), 'height': video.get('height', 0), 'video_codec': video.get('codec_name'), 'color_transfer': video.get('color_transfer'), 'audio_tracks': [{'index': i, 'codec': s.get('codec_name'), 'channels': s.get('channels'), 'title': s.get('tags', {}).get('title', f'音轨 {i + 1}')} for i, s in enumerate(audios)]}
+    try:
+        source_fps = float(Fraction(video.get('avg_frame_rate', '0/1')))
+    except (TypeError, ValueError, ZeroDivisionError):
+        source_fps = 0.
+    return {'duration': duration, 'width': video.get('width', 0), 'height': video.get('height', 0), 'source_fps': source_fps, 'video_codec': video.get('codec_name'), 'color_transfer': video.get('color_transfer'), 'audio_tracks': [{'index': i, 'codec': s.get('codec_name'), 'channels': s.get('channels'), 'title': s.get('tags', {}).get('title', f'音轨 {i + 1}')} for i, s in enumerate(audios)]}
 
 
 def preview_frame(path, time, ctx=None):

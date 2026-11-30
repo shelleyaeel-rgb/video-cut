@@ -4,8 +4,9 @@
 (() => {
   let capabilities = null, sources = [], current = {state:'idle',busy:false};
   let selected = null, checked = new Set(), projectJob = null, pending = false;
-  let projectVersion = 0, previewVersion = 0, wasBusy = false, pollTimer = null;
-  const states = {idle:'等待录制',starting:'正在准备',recording:'正在录制',stopping:'正在停止',finalizing:'保存与检查',ready:'已保存',interrupted:'录制中断',failed:'启动失败',created:'准备中'};
+  let projectVersion = 0, previewVersion = 0, wasBusy = false;
+  let resultMedia = '';
+  const states = {idle:'等待录制',starting:'正在准备',recording:'正在录制',stopping:'正在停止',finalizing:'保存与检查',processing:'正在自动成片',ready:'已保存',interrupted:'录制中断',failed:'启动失败',created:'准备中'};
   const detectionStates = {idle:'等待录制',warming:'识别准备中',running:'自动标记已开启',ready:'自动标记已就绪',complete:'标记已保存',incomplete:'有未完成识别区间',needs_rescan:'有待补查区间',degraded:'自动标记有缺口',failed:'自动标记不可用',disabled:'仅手动标记',stopped:'识别已结束'};
 
   function workspace(recording) {
@@ -13,6 +14,7 @@
     $('import-workspace').hidden = recording;
     $('show-recording').className = recording ? 'primary' : 'secondary';
     $('show-import').className = recording ? 'secondary' : 'primary';
+    if (!recording) $('auto-montage-video').pause();
   }
   $('show-recording').addEventListener('click', () => workspace(true));
   $('show-import').addEventListener('click', () => workspace(false));
@@ -23,9 +25,11 @@
     recordingBusy = busy;
     setBusy(!!activeJob);
     $('start-recording').disabled = busy || !!activeJob || !capabilities?.available || !$('capture-source').value;
-    $('stop-recording').disabled = !current.busy || ['stopping','finalizing'].includes(current.state);
+    $('stop-recording').disabled = pending || !current.busy || !['starting','recording'].includes(current.state);
     $('mark-recording').disabled = current.state !== 'recording';
-    ['capture-source','capture-audio','capture-fps','capture-detect','refresh-capture-sources'].forEach(id => $(id).disabled=busy || !!activeJob);
+    ['capture-source','capture-audio','capture-fps','capture-detect','capture-auto-montage','refresh-capture-sources'].forEach(id => $(id).disabled=busy || !!activeJob);
+    $('capture-montage-settings').hidden = !$('capture-auto-montage').checked;
+    ['capture-music','pick-capture-music','capture-target','capture-color-filter','capture-effect-preset'].forEach(id => $(id).disabled=busy || !!activeJob || !$('capture-auto-montage').checked);
     const editable = selected?.state==='ready' && !busy && !activeJob;
     ['save-project-selection','add-project-marker','export-collection','prepare-montage','rescan-recording','project-pre','project-post','project-marker-time'].forEach(id=>$(id).disabled=!editable);
     $('recover-recording').disabled=busy || !!activeJob;
@@ -39,11 +43,20 @@
     $('recording-clock').textContent = clock(status.elapsed_seconds || 0);
     $('recording-marker-count').textContent = status.marker_count || 0;
     $('recording-detection-state').textContent = detectionStates[status.detection_state] || status.detection_state || '';
-    $('recording-hotkey').textContent = status.busy ? (status.hotkey ? 'Ctrl + Alt + F8 · 手动标记' : '快捷键尚未就绪，可使用添加标记按钮') : '录制时可用 Ctrl + Alt + F8 标记';
+    $('recording-hotkey').textContent = status.state==='recording' ? (status.hotkey ? 'Ctrl + Alt + F8 · 手动标记' : '快捷键尚未就绪，可使用添加标记按钮') : status.busy ? '' : '录制时可用 Ctrl + Alt + F8 标记';
     const stats=status.stats || {};
     $('recording-health').textContent = [stats.encoder ? `编码 ${stats.encoder}` : '',status.gap_count ? `${status.gap_count} 处检测缺口` : ''].filter(Boolean).join(' · ');
     const warning=[status.error,...(status.warnings || [])].filter(Boolean).join('\n');
     $('recording-warning').hidden=!warning;$('recording-warning').textContent=warning;
+    const processing = status.state==='processing';
+    $('auto-montage-processing').hidden=!processing;
+    if (processing) {
+      const {stage, progress=0, detail} = status.auto_montage || {};
+      $('auto-montage-stage').textContent=stage || '正在自动成片';
+      $('auto-montage-progress').value=progress;
+      $('auto-montage-percent').textContent=`${Math.round(progress)}%`;
+      $('auto-montage-detail').textContent=detail || '';
+    }
     controls();
   }
 
@@ -62,13 +75,66 @@
   async function refreshSessions() {
     const response=await api('/api/recordings');
     $('recording-sessions').replaceChildren();
-    if(!response.sessions?.length){const p=document.createElement('p');p.className='hint';p.textContent='还没有录制记录。';$('recording-sessions').append(p);return;}
+    if(!response.sessions?.length){const p=document.createElement('p');p.className='hint';p.textContent='还没有录制记录。';$('recording-sessions').append(p);return [];}
     response.sessions.forEach(session=>{
       const button=document.createElement('button');button.type='button';button.className='secondary'+(selected?.id===session.id?' selected':'');
       const date=new Date(session.created_at).toLocaleString('zh-CN',{hour12:false});
       button.textContent=`${date}\n${states[session.state] || session.state} · ${session.markers?.length ?? session.marker_count ?? 0} 处标记`;
       button.addEventListener('click',safe(()=>loadProject(session.id)));$('recording-sessions').append(button);
     });
+    return response.sessions;
+  }
+
+  function restoreCapturePreset(preset) {
+    if (preset===undefined) return;
+    $('capture-auto-montage').checked=preset!==false;
+    if (preset && typeof preset==='object') {
+      $('capture-music').value=preset.music || '';
+      $('capture-target').value=preset.target ?? 90;
+      $('capture-effect-preset').value=preset.effect_preset || 'light';
+      $('capture-color-filter').value=preset.color_filter || 'original';
+    }
+  }
+
+  function capturePreset() {
+    if (!$('capture-auto-montage').checked) return false;
+    const target=Number($('capture-target').value);
+    if (!Number.isFinite(target) || target<5 || target>120) {
+      $('capture-montage-settings').open=true;
+      throw new Error('自动成片目标时长须在 5 至 120 秒之间。');
+    }
+    return {music:$('capture-music').value.trim(), target,
+      effect_preset:$('capture-effect-preset').value, color_filter:$('capture-color-filter').value};
+  }
+
+  function renderMontageResult(montage) {
+    const panel=$('auto-montage-result'), video=$('auto-montage-video'), download=$('download-auto-montage');
+    panel.hidden=!montage || montage.state==='pending';
+    const mediaId=montage?.media_id || '';
+    if (mediaId!==resultMedia) {
+      video.pause();
+      if (mediaId) {
+        video.src=mediaUrl(mediaId);
+        download.href=mediaUrl(mediaId);
+      } else {
+        video.removeAttribute('src');
+        video.load();
+        download.removeAttribute('href');
+      }
+      resultMedia=mediaId;
+    }
+    video.hidden=download.hidden=!mediaId;
+    if (panel.hidden) return;
+    const details=[];
+    if (montage.state==='complete' && mediaId) {
+      details.push(['已生成', Number.isFinite(montage.duration) ? clock(montage.duration) : '',
+        Number.isInteger(montage.clip_count) ? `${montage.clip_count} 个片段` : ''].filter(Boolean).join(' · '));
+    }
+    if (montage.message) details.push(montage.message);
+    if (['failed','interrupted','empty'].includes(montage.state)) details.push('可在下方调整标记，再点“选择音乐与特效”重新导出。');
+    $('auto-montage-summary').textContent=details.concat(montage.warnings || []).join('\n');
+    $('auto-montage-output').textContent=montage.output || '';
+    $('auto-montage-output').hidden=!montage.output;
   }
 
   async function loadProject(id) {
@@ -85,6 +151,7 @@
   function renderProject() {
     $('recording-project').hidden=!selected;
     if(!selected)return;
+    renderMontageResult(selected.auto_montage);
     $('project-state').textContent=states[selected.state] || selected.state;
     $('project-source').textContent=selected.source?.path || selected.source_path || '';
     const duration=selected.source?.metadata?.duration;
@@ -98,6 +165,7 @@
       const label=document.createElement('label'), checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.checked=checked.has(marker.event_id);
       checkbox.addEventListener('change',()=>{if(checkbox.checked)checked.add(marker.event_id);else checked.delete(marker.event_id);});
       const text=document.createElement('span');text.textContent=`${clock(marker.time)} · ${(marker.event_types || []).map(type=>typeLabels[type] || type).join(' / ') || '提示'}${marker.source==='manual'?' · 手动':marker.state==='needs_review'?' · 待确认':marker.state==='candidate'?' · 候选':''}`;
+      if (marker.classification==='npc') text.textContent+=' · 小兵';
       label.append(checkbox,text);row.append(label);
       const button=document.createElement('button');button.type='button';button.className='secondary';button.textContent='预览片段';
       button.addEventListener('click',safe(async()=>{
@@ -155,11 +223,19 @@
 
   $('refresh-capture-sources').addEventListener('click',safe(refreshSources));
   $('capture-source').addEventListener('change',controls);
+  $('capture-auto-montage').addEventListener('change',controls);
+  $('pick-capture-music').addEventListener('click',safe(async()=>{
+    pending=true;controls();
+    try {
+      const {path}=await api('/api/pick',{kind:'music'});
+      if (path) $('capture-music').value=path;
+    } finally {pending=false;controls();}
+  }));
   $('refresh-recordings').addEventListener('click',safe(refreshSessions));
   $('start-recording').addEventListener('click',safe(async()=>{
     const index=$('capture-source').value;if(index==='' || !sources[Number(index)])throw new Error('请先选择录制窗口。');
     pending=true;controls();
-    try{await api('/api/recording/start',{source:sources[Number(index)],audio:$('capture-audio').value==='system',fps:Number($('capture-fps').value),detect:$('capture-detect').checked,encoder:'auto'});renderStatus(await api('/api/recording'));await refreshSessions();}
+    try{await api('/api/recording/start',{source:sources[Number(index)],audio:$('capture-audio').value==='system',fps:Number($('capture-fps').value),detect:$('capture-detect').checked,encoder:'auto',auto_montage:capturePreset()});renderStatus(await api('/api/recording'));await refreshSessions();}
     finally{pending=false;controls();}
   }));
   $('stop-recording').addEventListener('click',safe(async()=>renderStatus(await api('/api/recording/stop',{}))));
@@ -172,6 +248,15 @@
   $('cancel-project-job').addEventListener('click',safe(async()=>{if(projectJob)await api('/api/cancel',{id:projectJob.id});}));
   $('prepare-montage').addEventListener('click',safe(async()=>{
     await saveSelection();recordingMontage=selected;
+    const preset=selected.options?.auto_montage;
+    if (preset && typeof preset==='object') {
+      $('music').value=preset.music || '';
+      $('target').value=preset.target ?? 90;
+      $('effect-preset').value=preset.effect_preset || 'light';
+      $('color-filter').value=preset.color_filter || 'original';
+      $('music-info').textContent=preset.music ? '已载入本次录制的背景音乐。' : '';
+      musicSettings();
+    }
     $('video').value=selected.source.path;invalidateTest();await inspect('video');
     $('recording-montage-note').hidden=false;$('recording-montage-note').textContent=`使用录制工程的 ${checked.size} 处已选标记，可直接选择音乐和特效，不必重新扫描。`;
     $('profile-test-panel').hidden=true;$('generation-hint').textContent='从已选高光按目标时长精选，并直接读取原片生成混剪。';
@@ -189,13 +274,18 @@
       wasBusy=status.busy;
       if(!status.busy && !projectJob && activeJob)workspace(false);
     } catch(error){$('recording-warning').hidden=false;$('recording-warning').textContent=`录制状态暂时无法读取：${error.message}。请保持程序运行后重试。`;}
-    finally{pollTimer=setTimeout(tick,1500);}
+    finally{setTimeout(tick,1500);}
   }
   async function init() {
     try{
       capabilities=await api('/api/recording/capabilities');
       $('recording-availability').textContent=capabilities.available?'录制组件已就绪 · 原片与标记保存在本机':`录制组件未就绪：${capabilities.reason || ''}。安装命令：${capabilities.install_command || '.venv\\Scripts\\python.exe scripts\\download_capture.py'}。导入剪辑仍可使用。`;
-      await refreshSessions();controls();
+      const sessions=await refreshSessions(), latest=sessions[0];
+      const previousPreset=sessions.find(session=>session.options?.auto_montage)?.options.auto_montage;
+      restoreCapturePreset(previousPreset);
+      if (latest?.options?.auto_montage===false) $('capture-auto-montage').checked=false;
+      controls();
+      if (latest?.auto_montage && latest.state==='ready' && latest.auto_montage.state!=='pending' && !projectVersion) await loadProject(latest.id);
       const state=await api('/api/state');
       if(state.active && (state.active_kind?.startsWith('recording_') || state.active_recording_mode==='collection')){
         const job=await api(`/api/job?id=${encodeURIComponent(state.active)}`);

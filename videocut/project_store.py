@@ -66,6 +66,11 @@ def _marker_values(marker, previous=None):
     return begin, end, payload
 
 
+def _recognized_text(marker):
+    return {''.join(text.split()).casefold() for entry in marker.get('evidence', [])
+            if isinstance(entry, dict) and isinstance(text := entry.get('text'), str) and text.strip()}
+
+
 class ProjectStore:
     """Each mutation is one FULL synchronous SQLite transaction.
 
@@ -236,7 +241,7 @@ class ProjectStore:
         return {'id': ident, 'start_us': begin, 'end_us': finish,
                 'start': begin/1_000_000, 'end': finish/1_000_000, 'kind': str(kind), 'reason': str(reason)}
 
-    def finalize_asset(self, session_id, path=None, metadata=None):
+    def finalize_asset(self, session_id, path=None, metadata=None, *, montage_pending=False):
         """Seal an already closed, recorder-validated file; never probe a live file."""
         with self._connect(write=True) as db:
             row = self._require(db, session_id)
@@ -259,6 +264,10 @@ class ProjectStore:
                        (ident, session_id, str(source), revision, signature, _json(metadata), now))
             db.execute('UPDATE sessions SET state=?,source_path=?,updated_at=? WHERE id=?',
                        ('ready', str(source), now, session_id))
+            if montage_pending:
+                details = json.loads(row['details_json'])
+                details['auto_montage'] = {'state': 'pending'}
+                db.execute('UPDATE sessions SET details_json=? WHERE id=?', (_json(details), session_id))
             return self._snapshot(db, session_id)
 
     def recover_interrupted(self):
@@ -274,7 +283,14 @@ class ProjectStore:
             return [self._snapshot(db, row['id']) for row in rows]
 
     def recover_pending(self):
-        """Alias used after the recording manager acquires its process lock."""
+        """Reconcile interrupted capture and post-processing while holding the recording lease."""
+        with self._connect(write=True) as db:
+            for row in db.execute("""SELECT id,details_json FROM sessions WHERE state='ready'
+                    AND json_extract(details_json,'$.auto_montage.state')='pending'""").fetchall():
+                details = json.loads(row['details_json'])
+                details['auto_montage'] = {'state': 'interrupted', 'message': '自动成片中断，可从已保存的工程重新导出。'}
+                db.execute('UPDATE sessions SET updated_at=?,details_json=? WHERE id=?',
+                           (_now(), _json(details), row['id']))
         return self.recover_interrupted()
 
     def update_selection(self, session_id, selected_ids, expected_revision=None, pre=None, post=None, **settings):
@@ -295,12 +311,13 @@ class ProjectStore:
             db.execute('UPDATE sessions SET updated_at=? WHERE id=?', (_now(), session_id))
             return self._snapshot(db, session_id)
 
-    def replace_automatic_markers(self, session_id, markers):
+    def replace_automatic_markers(self, session_id, markers, *, keep_existing=False):
         """Commit a completed rescan, preserving manual markers and review intent.
 
         One-to-one nearby matches of the same event type retain their UUID.
         Ambiguous matches receive fresh IDs; explicitly reviewed projects never
-        silently select new detections. Partial/failed rescans must not call us.
+        silently select new detections. Automatic gap scans keep unmatched live
+        observations, and only upgrade an existing candidate with stronger evidence.
         """
         if not isinstance(markers, list) or any(not isinstance(item, dict) for item in markers):
             raise ValueError('补扫事件清单无效。')
@@ -321,31 +338,51 @@ class ProjectStore:
                                  for ident, item in available.items()
                                  if types == set(item.get('event_types', ['kill']))
                                  and abs(begin-item['time_us']) <= 750_000)
+                if keep_existing and not choices:
+                    # A gap can start in the middle of an already-visible cue.
+                    # Require the same observed HUD text and actual time overlap.
+                    text = _recognized_text(payload)
+                    choices = [(0, ident) for ident, item in available.items()
+                               if types == set(item.get('event_types', ['kill']))
+                               and max(begin, item['time_us']) < min(end, item['end_us'])
+                               and text.intersection(_recognized_text(item))]
                 # Refuse uncertain same-time identities instead of transferring
                 # an exclusion to a different player's/target's notification.
                 reliable = choices and (len(choices) == 1 or choices[1][0]-choices[0][0] > 50_000)
                 if reliable:
                     ident = choices[0][1]
-                    available.pop(ident)
+                    previous = available.pop(ident)
                     matched += 1
+                    if keep_existing:
+                        new_classification = (previous.get('classification') == 'unknown' and
+                                              payload.get('classification') == 'npc')
+                        if (previous.get('state') == 'rejected' or payload.get('state') != 'confirmed' or
+                                previous.get('state') == 'confirmed' and not new_classification):
+                            continue
+                        begin, end = min(begin, previous['time_us']), max(end, previous['end_us'])
+                elif keep_existing and choices:
+                    continue  # Ambiguous identity in a gap's overlap with live samples.
                 else:
                     ident = uuid.uuid4().hex
                 payload['source'] = 'automatic'
                 payload.setdefault('state', 'confirmed')
                 replacements.append((ident, session_id, begin, end, _json(payload)))
-            automatic_ids = {item['event_id'] for item in old}
-            for ident in automatic_ids:
-                db.execute('DELETE FROM markers WHERE session_id=? AND id=?', (session_id, ident))
-            db.executemany('INSERT INTO markers VALUES (?,?,?,?,?)', replacements)
+            old_ids = {item['event_id'] for item in old}
+            if not keep_existing:
+                db.executemany('DELETE FROM markers WHERE session_id=? AND id=?',
+                               ((session_id, ident) for ident in old_ids))
+            db.executemany('INSERT OR REPLACE INTO markers VALUES (?,?,?,?,?)', replacements)
             surviving = {item[0] for item in replacements} | {
                 item['event_id'] for item in current['markers'] if item.get('source') == 'manual'}
+            if keep_existing:
+                surviving.update(old_ids)
             selection = (_json([ident for ident in current['selection'] if ident in surviving])
                          if current['selection_explicit'] else None)
             db.execute('UPDATE edits SET revision=revision+1,selection_json=? WHERE session_id=?', (selection, session_id))
             details = json.loads(self._require(db, session_id)['details_json'])
-            added = len(replacements)-matched
+            added = sum(row[0] not in old_ids for row in replacements)
             details['rescan_summary'] = {'matched': matched, 'new': added,
-                                         'removed': len(available),
+                                         'removed': 0 if keep_existing else len(available),
                                          'new_unselected': added if current['selection_explicit'] else 0,
                                          'selection_required': bool(added and current['selection_explicit'])}
             db.execute('UPDATE sessions SET updated_at=?,details_json=? WHERE id=?', (_now(), _json(details), session_id))
@@ -364,7 +401,8 @@ class ProjectStore:
         duration = float(asset['metadata']['duration'])
         if any(marker['event_id'] in selected and marker['time'] >= duration for marker in current['markers']):
             raise ValueError('选中标记超出已保存录像范围，可能位于未恢复的片尾，请取消这些标记后重试。')
-        settings = {**current['settings'], **(options or {})}
+        preset = current['options'].get('auto_montage')
+        settings = {**(preset if isinstance(preset, dict) else {}), **current['settings'], **(options or {})}
         context = RecordingSource(session_id, asset['id'], asset['revision'], current['revision'],
                                   asset['path'], asset['signature'], _json(current['markers']),
                                   tuple(current['selection']), mode,
@@ -373,7 +411,7 @@ class ProjectStore:
         context.validate()
         allowed = ('music', 'target', 'music_start', 'strength', 'game_volume', 'music_volume',
                    'audio_track', 'encoder', 'voice_mode', 'music_voice_mode', 'game_audio_track',
-                   'effect_preset')
+                   'effect_preset', 'color_filter')
         spec = {key: settings[key] for key in allowed if key in settings}
         spec.update(video=asset['path'], profile='delta-auto')
         if mode == 'collection':

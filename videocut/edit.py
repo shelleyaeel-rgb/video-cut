@@ -89,15 +89,48 @@ def plan_collection(events, source_duration, pre=5., post=2., fps=30):
     return clips
 
 
-def plan_clips(events, source_duration, target, beats=(), pre=5., post=2.):
+def _fit_recorded_fight(clip, frames):
+    """Keep the strongest contiguous run that fits, with room on both sides."""
+    if clip['end'] - clip['start'] <= frames:
+        return clip
+    items = clip['items']
+    left = reliable = count = confidence = 0
+    best = None
+    for right, item in enumerate(items):
+        reliable += item['reliable']
+        count += len(item['events'])
+        confidence += item['confidence_score']
+        while item['frame'] - items[left]['frame'] >= frames:
+            first = items[left]
+            reliable -= first['reliable']
+            count -= len(first['events'])
+            confidence -= first['confidence_score']
+            left += 1
+        # For otherwise equal runs, a tighter cluster leaves more context.
+        score = (reliable, count, confidence, items[left]['frame'] - item['frame'])
+        if best is None or score > best:
+            best, best_left, best_right = score, left, right
+    selected = items[best_left:best_right + 1]
+    first, last = selected[0]['frame'], selected[-1]['frame']
+    lead = first - selected[0]['start']
+    tail = max(item['end'] for item in selected) - last - 1
+    padding = frames - (last - first + 1)
+    if lead + tail > padding:
+        lead = round(padding * lead / (lead + tail))
+    start = max(clip['start'], min(first - lead, clip['end'] - frames))
+    return {'start': start, 'end': start + frames, 'items': selected}
+
+
+def plan_clips(events, source_duration, target, beats=(), pre=5., post=2., *, keep_fights=False):
     """Keep complete event windows, then select non-overlapping fights to budget.
 
     Visibility is not an event count: a single persistent indicator contributes
     at most three seconds of tail. Distinct later events extend the fight. Long
-    fights split at event boundaries rather than dropping events in the overlap.
+    imported fights split at event boundaries. Recording projects keep one shot
+    per fight and favor clusters of confirmed markers within the montage budget.
     All boundaries use output frames so alignment cannot overrun the budget.
     """
-    fps, max_frames, minimum_frames = 30, 300, 12
+    fps, minimum_frames = 30, 12
     try:
         source_duration, target, pre, post = map(float, (source_duration, target, pre, post))
     except (TypeError, ValueError):
@@ -106,7 +139,9 @@ def plan_clips(events, source_duration, target, beats=(), pre=5., post=2.):
         return []
     if min(source_duration, target) <= 0 or min(pre, post) < 0:
         return []
-    source_frames = math.floor(source_duration * fps + 1e-6)
+    source_frames = (math.ceil(source_duration * fps - 1e-6) if keep_fights else
+                     math.floor(source_duration * fps + 1e-6))
+    max_frames = source_frames if keep_fights else 10 * fps
     budget = math.floor(target * fps + 1e-6)
     if min(source_frames, budget) < minimum_frames:
         return []
@@ -118,7 +153,7 @@ def plan_clips(events, source_duration, target, beats=(), pre=5., post=2.):
             time = float(original['time'])
         except (KeyError, TypeError, ValueError):
             continue
-        if not math.isfinite(time) or not 0 <= time < source_frames / fps:
+        if not math.isfinite(time) or not 0 <= time < min(source_duration, source_frames / fps):
             continue
         event = dict(original, time=time)
         try:
@@ -143,7 +178,7 @@ def plan_clips(events, source_duration, target, beats=(), pre=5., post=2.):
     for event in sorted(unique.values(), key=lambda item: item['time']):
         frame = math.floor(event['time'] * fps)
         # Bound one detection's window even when stale UI persists for minutes.
-        tail = min(event['end'] - event['time'], 3.) + min(post, 3.)
+        tail = min(event['end'] - event['time'], 3.) + (post if keep_fights else min(post, 3.))
         end = min(source_frames, math.ceil((event['time'] + tail) * fps - 1e-6))
         end = max(frame + 1, end)
         start = max(0, math.floor((event['time'] - pre) * fps + 1e-6), end - max_frames)
@@ -157,6 +192,10 @@ def plan_clips(events, source_duration, target, beats=(), pre=5., post=2.):
 
     groups = []
     for item in frame_items.values():
+        if keep_fights:
+            item['reliable'] = sum(event.get('source') == 'manual' or event.get('state', 'confirmed') == 'confirmed'
+                                   for event in item['events'])
+            item['confidence_score'] = sum(round(event['confidence'] * 1000) for event in item['events'])
         start, end = item['start'], item['end']
         if groups and start <= groups[-1]['end'] + round(.35 * fps):
             groups[-1]['end'] = max(groups[-1]['end'], end)
@@ -182,6 +221,11 @@ def plan_clips(events, source_duration, target, beats=(), pre=5., post=2.):
             candidates.append({'start': start, 'end': end, 'items': items})
 
     def rank(clip):
+        if keep_fights:
+            viable = _fit_recorded_fight(clip, budget)
+            return (sum(item['reliable'] for item in viable['items']),
+                    sum(len(item['events']) for item in viable['items']),
+                    sum(item['confidence_score'] for item in viable['items']))
         return (sum(len(item['events']) for item in clip['items']),
                 sum(event['confidence'] for item in clip['items'] for event in item['events']))
 
@@ -196,17 +240,20 @@ def plan_clips(events, source_duration, target, beats=(), pre=5., post=2.):
             # than silently returning nothing because its full pre-roll won't fit.
             if remaining < min(budget, 2 * fps):
                 continue
-            choices = []
-            for item in clip['items']:
-                end = min(clip['end'], item['end'], item['frame'] + remaining - 1)
-                start = max(clip['start'], end - remaining)
-                end = min(clip['end'], start + remaining)
-                included = [i for i in clip['items'] if start <= i['frame'] < end]
-                if included:
-                    choices.append({'start': start, 'end': end, 'items': included})
-            if not choices:
-                continue
-            clip = max(choices, key=rank)
+            if keep_fights:
+                clip = _fit_recorded_fight(clip, remaining)
+            else:
+                choices = []
+                for item in clip['items']:
+                    end = min(clip['end'], item['end'], item['frame'] + remaining - 1)
+                    start = max(clip['start'], end - remaining)
+                    end = min(clip['end'], start + remaining)
+                    included = [i for i in clip['items'] if start <= i['frame'] < end]
+                    if included:
+                        choices.append({'start': start, 'end': end, 'items': included})
+                if not choices:
+                    continue
+                clip = max(choices, key=rank)
             length = clip['end'] - clip['start']
         selected.append(clip)
         used += length
@@ -232,6 +279,14 @@ def plan_clips(events, source_duration, target, beats=(), pre=5., post=2.):
         for beat in nearby:
             proposed = intended - beat
             new_start, new_end = start + proposed, end + proposed
+            if keep_fights:
+                # A beat must leave the first and last half-second of context
+                # intact when that much survived the source and duration limits.
+                last = clip['items'][-1]['frame']
+                latest_start = anchor - min(anchor - start, fps // 2)
+                earliest_end = last + 1 + min(end - last - 1, fps // 2)
+                if new_start > latest_start or new_end < earliest_end:
+                    continue
             if (new_start >= previous_end and new_end <= next_start
                     and new_start <= anchor and clip['items'][-1]['frame'] < new_end):
                 shift = proposed
@@ -242,6 +297,9 @@ def plan_clips(events, source_duration, target, beats=(), pre=5., post=2.):
                        'duration': frames / fps, 'output_start': round(cursor / fps, 6),
                        'events': [event for item in clip['items'] for event in item['events']],
                        'beat_shift': round(shift / fps, 4)})
+        if keep_fights and end / fps > source_duration:
+            output[-1].update(end=source_duration, source_duration=source_duration-start/fps,
+                              tail_padding=end/fps-source_duration)
         cursor += frames
         previous_end = end
     return output

@@ -8,7 +8,7 @@ import numpy as np
 
 from videocut.autodetect import Cue, candidates_from_ocr
 from videocut.realtime import (Detector, MarkerTracker, RealtimeCore,
-                               prepare_sample, roi_for_size)
+                               gate_score, prepare_sample, roi_for_size)
 
 
 def cue(name='甲', confidence=.95, kind='kill'):
@@ -31,12 +31,34 @@ class SampleTests(unittest.TestCase):
         self.assertTrue(np.array_equal(crop, cropped))
         self.assertEqual(copied_meta['roi'], list(roi_for_size(1920, 1080)))
 
+    def test_16_10_full_and_native_crops_include_observed_prompt_at_original_size(self):
+        frame = np.zeros((1080, 1728, 3), np.uint8)
+        # The knockdown text in a 1728x1080 replay occupies this source box.
+        frame[796:824, 790:930] = 255
+        crop, meta = prepare_sample(frame)
+        x0, y0, x1, y1 = meta['roi']
+        self.assertEqual((x0, y0, x1, y1), (604, 637, 1141, 843))
+        self.assertTrue(np.all(crop[796-y0:824-y0, 790-x0:930-x0] == 255))
+        native, _ = prepare_sample(frame[y0:y1, x0:x1], meta)
+        self.assertTrue(np.array_equal(native, crop))
+
     def test_rejects_unsupported_layout_and_scaled_native_crop(self):
         with self.assertRaises(ValueError):
             roi_for_size(3440, 1440)
         crop, meta = sample()
         with self.assertRaises(ValueError):
             prepare_sample(crop[::2], meta)
+
+    def test_low_center_text_and_icon_stay_visible_against_gold_background(self):
+        crop = np.full((206, 537, 3), (64, 149, 187), np.uint8)
+        self.assertEqual(gate_score(crop), 0)
+        for x in range(185, 320, 22):
+            crop[173:186, x:x+8] = 245
+        self.assertEqual(gate_score(crop), 0)
+        crop[138:154, 251:265] = 250
+        self.assertGreater(gate_score(crop), 0)
+        crop[:] = 255
+        self.assertEqual(gate_score(crop), 0)
 
     def test_roi_ocr_uses_source_height_for_text_size(self):
         image = np.zeros((206, 596, 3), np.uint8)
@@ -81,6 +103,40 @@ class MarkerTests(unittest.TestCase):
         tracker.finish()
         self.assertEqual(len(tracker.markers), 2)
 
+    def test_soldier_filter_requires_two_close_precise_name_readings(self):
+        for target, confidence, gap, expected in (
+            ('哈夫克士兵', .96, .2, 'npc'),
+            ('阿萨拉卫队士兵', .96, .2, 'npc'),
+            ('哈夫克士兵', .96, 1.5, 'unknown'),
+            ('哈夫克士兵', .8, .2, 'unknown'),
+            ('哈夫克士兵1', .96, .2, 'unknown'),
+        ):
+            with self.subTest(target=target, confidence=confidence, gap=gap):
+                tracker = MarkerTracker(lambda *args: None)
+                prompt = cue(target)
+                prompt.ocr_confidence = confidence
+                tracker.observe(0, [prompt])
+                marker = next(iter(tracker.markers.values()))
+                self.assertEqual(marker['classification'], 'unknown')
+                tracker.observe(gap, [prompt])
+                tracker.finish()
+                marker = next(iter(tracker.markers.values()))
+                self.assertEqual(marker['classification'], expected)
+                self.assertEqual(marker['included'], expected != 'npc')
+
+    def test_fading_soldier_name_does_not_add_events_or_classify_partial_evidence(self):
+        tracker = MarkerTracker(lambda *args: None)
+        names = ('阿萨拉卫队士具', '阿萨拉卫队士兵', '阿萨拉卫队士', '阿萨拉卫队', '阿萨拉卫队士兵')
+        for index, name in enumerate(names):
+            reading = cue(name)
+            reading.ocr_confidence = .99
+            tracker.observe(index*.2, [reading])
+        tracker.finish()
+        self.assertEqual(len(tracker.markers), 1)
+        marker = next(iter(tracker.markers.values()))
+        self.assertEqual(marker['classification'], 'unknown')
+        self.assertTrue(marker['included'])
+
     def test_weak_single_read_remains_reviewable(self):
         tracker = MarkerTracker(lambda *args: None)
         tracker.observe(1, [cue(confidence=.6)])
@@ -113,6 +169,17 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(len(result['markers']), 2)
         self.assertEqual(result['markers'][0]['state'], 'needs_review')
         self.assertEqual(result['gaps'][0]['reason'], 'sample_gap')
+
+    def test_intermittent_gate_misses_do_not_split_a_continuing_notification(self):
+        crop, meta = sample()
+        reads = iter(([cue()], [], [cue()]))
+        core = RealtimeCore(recognize=lambda *args: next(reads))
+        with patch('videocut.realtime.gate_score', side_effect=[1, 0, 1, 0, 0, 1]):
+            for index in range(6):
+                core.process(crop, index*.2, meta)
+        markers = core.finish()['markers']
+        self.assertEqual(len(markers), 1)
+        self.assertEqual((markers[0]['time'], markers[0]['end']), (0., 1.))
 
     def test_ring_and_ocr_rate_remain_bounded(self):
         crop, meta = sample()

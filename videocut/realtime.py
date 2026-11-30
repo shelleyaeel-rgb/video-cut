@@ -1,6 +1,6 @@
 """Bounded, process-isolated Delta HUD detection using recording timestamps.
 
-The initial preset covers the observed Chinese, 16:9, default-HUD notification
+The initial preset covers the observed Chinese, 16:9 and 16:10, default-HUD notification
 layout. It is deliberately not a claim to support every Delta Force game mode.
 ``push`` accepts BGR source images, or original-resolution crops with ``roi``
 and ``source_width/source_height`` metadata. It never invokes OCR or callbacks.
@@ -26,12 +26,13 @@ from .media import Context, probe
 PROFILE = 'delta_16_9_v1'
 SAMPLE_FPS = 15
 ROI = (.35, .59, .66, .78)
+SOLDIER_NAMES = frozenset({'哈夫克士兵', '阿萨拉卫队士兵'})
 
 
 def roi_for_size(width, height):
     width, height = int(width), int(height)
-    if min(width, height) <= 0 or abs(width / height - 16 / 9) > .04:
-        raise ValueError('实时提示识别目前仅支持 16:9 游戏画面。')
+    if min(width, height) <= 0 or min(abs(width/height - ratio) for ratio in (16/9, 16/10)) > .04:
+        raise ValueError('实时提示识别目前仅支持 16:9 或 16:10 游戏画面。')
     if height < 720:
         raise ValueError('实时提示识别需要至少 720p 的游戏画面。')
     return (math.floor(width*ROI[0]), math.floor(height*ROI[1]),
@@ -66,13 +67,19 @@ def gate_score(image):
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     gold = ((hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 38) &
             (hsv[:, :, 1] >= 75) & (hsv[:, :, 2] >= 150))
-    mask = (((low >= 145) & ((high.astype(np.int16)-low) <= 80)) | gold).astype(np.uint8)
+    neutral = high.astype(np.int16)-low
+    mask = (((low >= 145) & (neutral <= 80)) | gold).astype(np.uint8)
+    if np.count_nonzero(mask) > mask.size / 2:
+        # Sunlit grass and sand can join glyphs into a single gold component.
+        # In a bright crop, isolate the brighter whites and saturated HUD gold.
+        gold &= (hsv[:, :, 0] <= 29) & (hsv[:, :, 1] >= 110) & (hsv[:, :, 2] >= 215)
+        mask = (((low >= 185) & (neutral <= 32)) | gold).astype(np.uint8)
     scale = image.shape[0] / (1080 * (ROI[3]-ROI[1]))
     # Both the notification's fixed text band and its central icon must contain
     # small glyphs. Bright gun edges elsewhere in the crop are not enough.
     height, width = image.shape[:2]
-    text_mask = mask[round(height*.57):round(height*.83), round(width*.15):round(width*.83)]
-    icon_mask = mask[round(height*.33):round(height*.64), round(width*.38):round(width*.59)]
+    text_mask = mask[round(height*.57):round(height*.94), round(width*.15):round(width*.83)]
+    icon_mask = mask[round(height*.33):round(height*.78), round(width*.38):round(width*.59)]
     _, _, stats, _ = cv2.connectedComponentsWithStats(text_mask, 8)
     glyphs = [row for row in stats[1:] if
               2*scale <= row[2] <= 90*scale and 3*scale <= row[3] <= 60*scale
@@ -88,6 +95,12 @@ def gate_score(image):
     if coverage > .65:
         return 0.
     return min(1., len(glyphs)/12) * min(1., coverage/.012)
+
+
+def _soldier_name(cue):
+    if cue.target in SOLDIER_NAMES and cue.ocr_confidence is not None and cue.ocr_confidence >= .9:
+        return cue.target
+    return ''
 
 
 class MarkerTracker:
@@ -106,13 +119,14 @@ class MarkerTracker:
             state = 'needs_review'
         if track['end'] - track['time'] > 8:
             state = 'rejected'
+        npc = track['npc']
         marker = {'id': track['id'], 'event_id': track['id'],
                   'time': round(track['time'], 6), 'end': round(track['end'], 6),
                   'event_types': [cue.event_type], 'state': state,
                   'confidence': cue.confidence, 'samples': track['samples'],
-                  'classification': 'unknown', 'included': state != 'rejected',
+                  'classification': 'npc' if npc else 'unknown', 'included': state != 'rejected' and not npc,
                   'source': 'realtime', 'profile': PROFILE,
-                  'reason': '提示文字与邻近图标；玩家与小兵待确认',
+                  'reason': f'连续清晰提示中的目标名匹配{npc}' if npc else '提示文字与邻近图标；玩家与小兵待确认',
                   'matches': [{'id': 'realtime-ocr', 'name': cue.text, 'confidence': cue.confidence}],
                   'evidence': list(track['evidence']), 'final': final}
         self.markers[track['id']] = marker
@@ -122,7 +136,7 @@ class MarkerTracker:
         if len(self.active) >= 8:
             self._publish(self.active.pop(0), final=True, uncertain=True)
         track = {'id': str(uuid.uuid4()), 'time': pts, 'end': pts,
-                 'cue': cue, 'samples': 1, 'evidence': [], 'pending': None}
+                 'cue': cue, 'samples': 1, 'npc': '', 'last_npc': None, 'evidence': [], 'pending': None}
         self._evidence(track, pts, cue)
         self.active.append(track)
         self._publish(track)
@@ -130,6 +144,11 @@ class MarkerTracker:
 
     @staticmethod
     def _evidence(track, pts, cue):
+        name = _soldier_name(cue)
+        previous = track['last_npc']
+        if name and previous and previous[1] == name and 0 < pts-previous[0] <= .8:
+            track['npc'] = name
+        track['last_npc'] = (pts, name) if name else None
         if len(track['evidence']) < 5:
             track['evidence'].append({'time': round(pts, 6), 'box': list(cue.box),
                                       'text': cue.text, 'confidence': cue.confidence,
@@ -145,7 +164,15 @@ class MarkerTracker:
             score = cue.ocr_confidence if cue.ocr_confidence is not None else cue.confidence
             return cue.target if score >= .9 else ''
         left, right = reliable(a), reliable(b)
-        return not left or not right or left == right
+        if not left or not right or left == right:
+            return True
+        # OCR often drops the final colored glyphs as a notification fades.
+        # A similar reading may continue a known soldier's track, but only
+        # repeated exact readings can classify it as an NPC.
+        name, other = (left, right) if left in SOLDIER_NAMES else (right, left)
+        return name in SOLDIER_NAMES and len(other) >= 3 and (
+            name.startswith(other) or len(name) == len(other) and
+            sum(a != b for a, b in zip(name, other)) == 1)
 
     def observe(self, pts, cues):
         if not cues:
@@ -174,8 +201,8 @@ class MarkerTracker:
                 track['end'] = max(pts, track['end'])
                 track['samples'] += 1
                 track['pending'] = None
-                if cue.confidence > track['cue'].confidence:
-                    track['cue'] = cue
+                track['cue'] = max((track['cue'], cue),
+                                   key=lambda reading: (bool(_soldier_name(reading)), reading.confidence))
                 self._evidence(track, pts, cue)
                 self._publish(track)
             used.add(track['id'])
@@ -248,23 +275,19 @@ class RealtimeCore:
         if not score:
             self.tracker.blank(pts)
             return
+        # A gated frame with illegible text breaks a run of observed blanks.
+        self.tracker.blank_since = None
         self.stats['gated_frames'] += 1
         if pts-self.last_ocr < .18:
             return
-        # Prefer clear recent samples, but never back-date a subsequent update.
-        choices = [s for s in self.ring if s[0] > self.last_ocr and pts-s[0] <= .2 and s[3]]
-        choices.sort(key=lambda s: (s[3], s[0]), reverse=True)
-        # Keep up to three eligible images in the ring, but read only the best
-        # one now. The next sampling opportunity retries without tripling OCR
-        # work on every bright background false candidate.
-        for sample_pts, crop, sample_meta, _ in choices[:1]:
-            started = time.perf_counter()
-            cues = self.recognize(crop, sample_meta)
-            self.stats['ocr_seconds'] += time.perf_counter()-started
-            self.stats['ocr_calls'] += 1
-            if cues:
-                self.tracker.observe(sample_pts, cues)
-                break
+        choices = (s for s in self.ring if s[0] > self.last_ocr and pts-s[0] <= .2 and s[3])
+        sample_pts, crop, sample_meta, _ = max(choices, key=lambda s: (s[3], s[0]))
+        started = time.perf_counter()
+        cues = self.recognize(crop, sample_meta)
+        self.stats['ocr_seconds'] += time.perf_counter()-started
+        self.stats['ocr_calls'] += 1
+        if cues:
+            self.tracker.observe(sample_pts, cues)
         self.last_ocr = pts
 
     def finish(self):

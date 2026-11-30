@@ -70,6 +70,16 @@ class App:
                 raise ValueError('请先完成或取消当前任务后开始录制。')
             return self.recording.start(options)
 
+    def recording_project_view(self, project):
+        montage = project.get('auto_montage')
+        if montage and montage.get('state') == 'complete':
+            output = Path(montage['output'])
+            if output.is_file():
+                montage['media_id'] = self.register(output)
+            else:
+                montage['message'] = '成片文件已移动或删除，可从工程重新导出。'
+        return project
+
     def begin_exit(self, update=False):
         with self.lock:
             if not self.desktop or not self.request_exit:
@@ -317,7 +327,8 @@ def handler_for(app):
             elif parsed.path == '/api/recordings':
                 self.json({'sessions': app.recording.store.list_sessions()})
             elif parsed.path == '/api/recording/project':
-                self.json(app.recording.store.get_session(query.get('id', [''])[0]))
+                project = app.recording.store.get_session(query.get('id', [''])[0])
+                self.json(app.recording_project_view(project))
             elif parsed.path == '/api/job':
                 self.json(app.snapshot(query.get('id', [''])[0]))
             elif parsed.path == '/api/template-image':
@@ -401,8 +412,9 @@ def handler_for(app):
             elif route == '/api/recording/selection':
                 if app.recording_busy:
                     raise ValueError('请停止录制后整理片段。')
-                self.json(app.recording.store.update_selection(data.get('session_id'), data.get('selected_ids', []),
-                    expected_revision=data.get('revision'), pre=data.get('pre'), post=data.get('post')))
+                project = app.recording.store.update_selection(data.get('session_id'), data.get('selected_ids', []),
+                    expected_revision=data.get('revision'), pre=data.get('pre'), post=data.get('post'))
+                self.json(app.recording_project_view(project))
             elif route == '/api/recording/add-marker':
                 if app.recording_busy:
                     raise ValueError('录制中请使用实时标记按钮。')

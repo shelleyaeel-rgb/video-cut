@@ -9,7 +9,7 @@
 <body>
 <header class="topbar"><a class="brand" href="/"><span class="brand-mark">▰</span> 烽火剪辑 <small>LOCAL STUDIO</small></a><span class="local"><i></i> 仅在本机处理 <span class="version" id="app-version">正在读取版本</span></span></header>
 <main>
-  <section class="heading"><div class="eyebrow">三角洲 · 录制与高光</div><h1>录下对局，留下高光。</h1><p>录制时标记精彩瞬间，结束后整理片段，再为高光配上音乐。</p></section>
+  <section class="heading"><div class="eyebrow">三角洲 · 录制与高光</div><h1>录下对局，留下高光。</h1><p>开始录制前选好音乐和效果，结束后自动生成高光混剪。</p></section>
   <div id="error" class="notice error" role="alert" hidden></div>
   <nav class="workflow-tabs" aria-label="工作区"><button id="show-recording" class="primary" type="button">录制与高光</button><button id="show-import" class="secondary" type="button">导入录像 / 混剪</button></nav>
   <section id="recording-workspace">
@@ -17,14 +17,28 @@
       <div class="recording-heading"><div><div class="panel-title"><span class="step">01</span><h2 id="recording-title">录制三角洲</h2><span class="tag" id="recording-state">检查组件</span></div><p class="hint" id="recording-availability">正在检查本机录制组件…</p></div><output id="recording-clock" class="recording-clock">00:00.0</output></div>
       <div class="recording-options"><div><label for="capture-source">录制窗口</label><div class="file-row"><select id="capture-source"><option value="">点击刷新，选择游戏窗口</option></select><button id="refresh-capture-sources" class="secondary" type="button">刷新</button></div></div><div><label for="capture-audio">声音</label><select id="capture-audio"><option value="system">系统声音</option><option value="none">静音录制</option></select></div><div><label for="capture-fps">画质</label><select id="capture-fps"><option value="60">1080p · 60 帧</option><option value="30">1080p · 30 帧</option></select></div></div>
       <label class="check-row"><input type="checkbox" id="capture-detect" checked>录制时自动寻找击倒 / 击败提示</label>
-      <p class="hint">自动标记适用于中文、16:9、默认 HUD 的三角洲提示布局。系统声音包含当前播放设备上的其他应用声音。</p>
+      <p class="hint">自动标记适用于 16:9 或 16:10 画面中的中文默认 HUD。系统声音包含当前播放设备上的其他应用声音。</p>
+      <label class="check-row"><input type="checkbox" id="capture-auto-montage" checked>结束录制后自动生成高光混剪</label>
+      <details id="capture-montage-settings" class="advanced settings-details"><summary>自动成片预设</summary>
+        <label for="capture-music">背景音乐 <span class="optional">可选</span></label><div class="file-row"><input id="capture-music" type="text" placeholder="留空使用录像原声" autocomplete="off"><button id="pick-capture-music" type="button" class="secondary">选择音乐</button></div>
+        <div class="montage-options">
+          <div><label for="capture-target">目标时长 / 秒</label><input id="capture-target" type="number" min="5" max="120" value="90" required></div>
+          <div><label for="capture-color-filter">滤镜</label><select id="capture-color-filter"><option value="original">原色</option><option value="contrast">对比增强</option></select></div>
+          <div><label for="capture-effect-preset">特效风格</label><select id="capture-effect-preset"><option value="light">轻量卡点</option><option value="impact">击杀冲击</option><option value="none">干净剪辑</option></select></div>
+        </div>
+      </details>
       <div class="recording-actions"><button id="start-recording" class="primary" type="button" disabled>● 开始录制</button><button id="stop-recording" class="danger-button" type="button" disabled>结束录制</button><button id="mark-recording" class="secondary" type="button" disabled>添加标记</button><span id="recording-hotkey" class="hint">录制时可用 Ctrl + Alt + F8 标记</span></div>
       <div class="recording-metrics"><span>已保存标记 <strong id="recording-marker-count">0</strong></span><span id="recording-detection-state">等待录制</span><span id="recording-health"></span></div>
       <p id="recording-warning" class="notice" role="status" hidden></p>
+      <div id="auto-montage-processing" class="montage-progress" hidden><div class="progress-title"><strong id="auto-montage-stage" role="status"></strong><span id="auto-montage-percent"></span></div><progress id="auto-montage-progress" aria-labelledby="auto-montage-stage" max="100" value="0"></progress><p id="auto-montage-detail" class="hint"></p></div>
     </section>
     <div class="recording-library">
       <section class="panel sessions-panel"><div class="panel-title"><h2>录制记录</h2><button id="refresh-recordings" class="text-button" type="button">刷新</button></div><p class="hint">录像与标记保存在本机，可稍后继续整理。</p><div id="recording-sessions" class="session-list"><p class="hint">还没有录制记录。</p></div></section>
       <section class="panel recording-project" id="recording-project" hidden>
+        <section id="auto-montage-result" class="montage-result" hidden><h2>自动成片</h2><p id="auto-montage-summary" class="hint" role="status"></p>
+          <video id="auto-montage-video" aria-label="自动成片预览" controls playsinline preload="metadata" hidden></video>
+          <p id="auto-montage-output" class="hint path"></p><a id="download-auto-montage" class="secondary" download="highlights.mp4" hidden>保存成片 ↓</a>
+        </section>
         <div class="panel-title"><span class="step">02</span><h2>整理高光</h2><span class="tag" id="project-state"></span></div><p id="project-source" class="hint path"></p><p id="project-summary" class="hint"></p>
         <div class="project-toolbar"><div><label for="project-pre">标记前 / 秒</label><input id="project-pre" type="number" min="0" max="30" step="0.5" value="5"></div><div><label for="project-post">标记后 / 秒</label><input id="project-post" type="number" min="0" max="30" step="0.5" value="2"></div><button class="secondary" id="save-project-selection" type="button">保存选择</button></div>
         <p class="hint">原声集锦保留全部勾选片段，自动合并重叠范围；混剪会根据目标时长精选。</p>
@@ -52,6 +66,7 @@
     <label for="target">目标时长 / 秒</label><input type="number" id="target" min="5" max="120" value="90">
     <p class="hint">按目标时长精选；镜头不足时生成更短的集锦。</p>
     <label for="effect-preset">特效风格</label><select id="effect-preset"><option value="light">轻量卡点</option><option value="impact">击杀冲击</option><option value="none">干净剪辑</option></select>
+    <label for="color-filter">滤镜</label><select id="color-filter"><option value="original">原色</option><option value="contrast">对比增强</option></select>
     <label for="strength">特效强度 <output id="strength-value">适中</output></label><input id="strength" type="range" min="0" max="1" step="0.1" value="0.5"><div class="range-labels"><span>原片</span><span>放大 · 闪光 · 效果音</span></div>
     <details class="advanced settings-details"><summary>声音与导出设置</summary>
       <label for="music-start">音乐起点 / 秒</label><input type="number" id="music-start" min="0" step="0.1" value="0" disabled>

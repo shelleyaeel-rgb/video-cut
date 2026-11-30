@@ -337,6 +337,7 @@ $('generate').addEventListener('click',safe(async () => {
       ? {signature:testResult.review_signature,excluded:[],excluded_ids:excluded.map(event=>event.event_id)}
       : {signature:testResult.review_signature,excluded:excluded.map(event=>[event.time,event.end])};
   }
+  spec.color_filter=$('color-filter').value || 'original';
   const job=recordingMontage
     ? await api('/api/recording/generate',{session_id:recordingMontage.id,mode:'montage',options:{...spec,effect_preset:$('effect-preset')?.value || undefined}})
     : await api('/api/generate',spec);

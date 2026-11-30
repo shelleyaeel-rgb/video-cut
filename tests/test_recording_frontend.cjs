@@ -7,6 +7,8 @@ const vm = require('node:vm');
 const {randomUUID} = require('node:crypto');
 const appCode = fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8');
 const recordingCode = fs.readFileSync(path.join(__dirname, '../web/recording.js'), 'utf8');
+const markup = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
+const autoMontageChecked = /<input\b(?=[^>]*\bid="capture-auto-montage")[^>]*\bchecked\b[^>]*>/i.test(markup);
 const settle = async () => { await new Promise(setImmediate); await new Promise(setImmediate); };
 const copy = value => JSON.parse(JSON.stringify(value));
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return {promise, resolve}; };
@@ -22,6 +24,7 @@ function page({sessions=[project()], status={state:'idle',busy:false}, onRequest
   const nodes = new Map(), requests = [], timers = new Map();
   const defaults = {'voice-mode':'keep','music-voice-mode':'keep','scan-scope':'all',
     'capture-audio':'system','capture-fps':'60','project-pre':'5','project-post':'2',
+    'capture-color-filter':'original','capture-effect-preset':'light','capture-target':'90','color-filter':'original',
     'target':'90','strength':'.5','game-volume':'.65','music-volume':'.65','threshold':'.82',
     'audio-track':'0','encoder':'cpu','effect-preset':'light'};
   let nextTimer=0;
@@ -29,13 +32,15 @@ function page({sessions=[project()], status={state:'idle',busy:false}, onRequest
     if (!nodes.has(id)) {
       const handlers = {}, callbacks = {};
       nodes.set(id, {id,tagName:tag.toUpperCase(),value:defaults[id] ?? '', textContent:'',hidden:true,
-        disabled:false,checked:id==='capture-detect',children:[],handlers,paused:0,
+        disabled:false,checked:id==='capture-detect' || (id==='capture-auto-montage' && autoMontageChecked),
+        children:[],handlers,paused:0,
         addEventListener(name, fn) { (callbacks[name] ||= []).push(fn); handlers[name] = async event => {
           for (const callback of callbacks[name]) await callback(event || {target:this});
         }; },
         append(...children) { this.children.push(...children); },
         replaceChildren(...children) { this.children=[...children]; if (this.id==='capture-source') this.value=children[0]?.value ?? ''; },
-        add(child) { this.children.push(child); }, after() {}, getContext() {return {};}, pause() {this.paused++;}
+        add(child) { this.children.push(child); }, after() {}, getContext() {return {};}, pause() {this.paused++;},
+        removeAttribute(name) { delete this[name]; }, load() {}
       });
     }
     return nodes.get(id);
@@ -284,3 +289,80 @@ test('changing the imported path clears the recording montage binding before gen
   assert.ok(p.requests.some(item=>item.route==='/api/generate'&&item.body.video==='C:/other-source.mp4'));
   assert.ok(!p.requests.some(item=>item.route==='/api/recording/generate'));
 });
+
+test('starting captures the current montage preset and sends false when automatic export is switched off',async()=>{
+  const settings=[];
+  for(const enabled of [true,false]){
+    const status={state:'idle',busy:false};
+    const p=page({status,onRequest:route=>{
+      if(route==='/api/recording/start'){
+        Object.assign(status,{state:'recording',busy:true,session_id:'capture'});
+        return {session_id:'capture'};
+      }
+    }});
+    await settle();await p.chooseSource();
+    const toggle=p.node('capture-auto-montage');
+    assert.equal(toggle.checked,true);
+    p.node('capture-music').value='D:/音乐/战斗.wav';
+    p.node('capture-color-filter').value='contrast';
+    p.node('capture-effect-preset').value='impact';
+    p.node('capture-target').value='28';
+    if(!enabled){toggle.checked=false;await toggle.handlers.change();}
+    await p.click('start-recording');
+    settings.push(p.requests.find(item=>item.route==='/api/recording/start').body.auto_montage);
+  }
+  assert.deepEqual(settings,[{music:'D:/音乐/战斗.wav',color_filter:'contrast',effect_preset:'impact',target:28},false]);
+});
+
+test('a refresh during processing displays server progress and opens the finished film when ready',async()=>{
+  const status={state:'processing',busy:true,session_id:'project-a',
+    auto_montage:{state:'running',stage:'渲染镜头',progress:72,detail:'1 / 2'}};
+  const sessions=[project()];
+  const p=page({status,sessions});await settle();
+  assert.match(p.node('auto-montage-stage').textContent,/渲染镜头/);
+  assert.equal(Number(p.node('auto-montage-progress').value),72);
+  assert.equal(p.node('stop-recording').disabled,true);
+  assert.equal(p.node('generate').disabled,true);
+  const output='D:/outputs/fight.mp4';
+  const result={state:'complete',output,duration:20.9,clip_count:2,media_id:'server-film'};
+  sessions[0].auto_montage=result;
+  Object.assign(status,{state:'ready',busy:false,auto_montage:result});await p.tick();
+  assert.equal(p.node('auto-montage-result').hidden,false);
+  assert.ok(p.node('auto-montage-video').src.includes('server-film'));
+  assert.ok(p.node('auto-montage-output').textContent.includes(output));
+  assert.equal(p.node('generate').disabled,false);
+  assert.ok(!p.requests.some(item=>['/api/recording/start','/api/recording/generate'].includes(item.route)));
+});
+
+test('a fresh app restores the saved film, registered media and capture preset from history',async()=>{
+  const preset={music:'D:/songs/saved.wav',color_filter:'contrast',effect_preset:'impact',target:38};
+  const complete={state:'complete',output:'D:/outputs/saved.mp4',duration:15,clip_count:1};
+  const saved=project('saved',{options:{auto_montage:preset},auto_montage:complete});
+  const p=page({sessions:[saved],onRequest:route=>{
+    if(route==='/api/recording/project?id=saved')return {...saved,auto_montage:{...complete,media_id:'fresh-media'}};
+  }});
+  await settle();
+  assert.equal(p.node('auto-montage-result').hidden,false);
+  assert.ok(p.node('auto-montage-video').src.includes('fresh-media'));
+  assert.ok(p.node('auto-montage-output').textContent.includes(complete.output));
+  assert.equal(p.node('capture-music').value,preset.music);
+  assert.equal(p.node('capture-color-filter').value,preset.color_filter);
+  assert.equal(p.node('capture-effect-preset').value,preset.effect_preset);
+  assert.equal(Number(p.node('capture-target').value),preset.target);
+  assert.ok(!p.requests.some(item=>item.route==='/api/recording/start'));
+});
+
+for(const [state,message] of [['empty','这场没有可用的高光'],['failed','自动成片失败，原片已保存']]){
+  test(`a saved ${state} result shows its reason and offers editing without playing a previous film`,async()=>{
+    const good=project('good',{auto_montage:{state:'complete',output:'D:/good.mp4',media_id:'good-media',duration:9,clip_count:1}});
+    const problem=project('problem',{auto_montage:{state,message}});
+    const p=page({sessions:[good,problem]});await settle();await p.open(0);
+    assert.ok(p.node('auto-montage-video').src.includes('good-media'));
+    await p.open(1);
+    assert.equal(p.node('auto-montage-result').hidden,false);
+    assert.ok(p.node('auto-montage-summary').textContent.includes(message));
+    assert.equal(p.node('auto-montage-video').hidden,true);
+    assert.equal(p.node('prepare-montage').disabled,false);
+    assert.equal(p.node('project-source').textContent,problem.source.path);
+  });
+}

@@ -76,6 +76,19 @@ class RecordingHttpTests(unittest.TestCase):
         self.recorder.start.assert_not_called()
         self.recorder.stop.assert_not_called()
 
+    def test_saved_movie_gets_a_fresh_media_id(self):
+        ident = self.session['id']
+        self.store.update_session(ident, auto_montage={'state': 'complete', 'output': str(self.source)})
+        _, project = self.request('/api/recording/project?id='+ident)
+        movie = project['auto_montage']
+        self.assertEqual(self.app.media[movie['media_id']], self.source)
+        self.assertNotIn('media_id', self.store.get_session(ident)['auto_montage'])
+        _, saved = self.request('/api/recording/selection', {'session_id': ident, 'selected_ids': []})
+        self.assertEqual(saved['auto_montage']['media_id'], movie['media_id'])
+        self.source.unlink()
+        _, project = self.request('/api/recording/project?id='+ident)
+        self.assertNotIn('media_id', project['auto_montage'])
+
     def test_export_uses_store_snapshot_and_ignores_browser_events_and_video(self):
         output = self.root / 'export.mp4'
         output.write_bytes(b'output fixture')

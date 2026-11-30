@@ -26,11 +26,19 @@ def finite_number(spec, key, default, low, high):
     return value
 
 
-def validate(spec):
+def visual_preset(spec):
+    color_filter = spec.get('color_filter', 'original')
+    if color_filter not in ('original', 'contrast'):
+        raise ValueError('请选择原色或对比增强滤镜。')
     preset = spec.get('effect_preset')
+    if preset is not None and preset not in ('none', 'light', 'impact'):
+        raise ValueError('请选择原片、轻量或击杀冲击特效。')
+    return preset, color_filter
+
+
+def validate(spec):
+    preset, color_filter = visual_preset(spec)
     if preset is not None:
-        if preset not in ('none', 'light', 'impact'):
-            raise ValueError('请选择原片、轻量或击杀冲击特效。')
         spec = {**spec, 'strength': {'none': 0., 'light': .3, 'impact': .7}[preset]}
     music_path = spec.get('music')
     music = local_file(music_path, audio=True) if music_path is not None and str(music_path).strip() else None
@@ -43,6 +51,7 @@ def validate(spec):
         'game_volume': finite_number(spec, 'game_volume', .65, 0, 2),
         'music_volume': finite_number(spec, 'music_volume', .65, 0, 2) if music else 0,
         'strength': finite_number(spec, 'strength', .5, 0, 1),
+        'color_filter': color_filter,
         'threshold': finite_number(spec, 'threshold', .82, .5, .99),
         'audio_track': int(finite_number(spec, 'audio_track', 0, 0, 63)),
         'encoder': 'nvenc' if spec.get('encoder') == 'nvenc' else 'cpu',
@@ -67,6 +76,8 @@ def render_clip(cfg, meta, clip, dest, encoder, ctx):
     duration = clip['duration']
     args = ffmpeg_args() + ['-ss', str(clip['start']), '-i', cfg['video']]
     filters = [f'scale={ow}:{oh}', 'setsar=1', 'fps=30', 'setpts=PTS-STARTPTS']
+    if cfg.get('color_filter') == 'contrast':
+        filters.append('eq=contrast=1.12:saturation=1.06')
     strength = cfg['strength']
     for event in unique_effect_events(clip['events']):
         hit = max(0., event['time']-clip['start'])
@@ -120,7 +131,7 @@ def generate(spec, ctx=None, ident=None, *, detection_cache=None, recording_sour
         collection = recording_source.mode == 'collection'
         if collection:
             spec.pop('effect_preset', None)
-            spec.update(music='', target=90, strength=0, game_volume=1,
+            spec.update(music='', target=90, strength=0, color_filter='original', game_volume=1,
                         voice_mode='keep', music_voice_mode='keep')
     cfg = validate(spec)
     ctx.record('settings', settings=cfg)
@@ -188,7 +199,7 @@ def generate(spec, ctx=None, ident=None, *, detection_cache=None, recording_sour
                if recording_source is not None else
                {'pre': 3.2, 'post': .8} if cfg['profile'].get('kind') == 'demo' else {})
     clips = (plan_collection(events, meta['duration'], **padding) if collection else
-             plan_clips(events, meta['duration'], budget, beats, **padding))
+             plan_clips(events, meta['duration'], budget, beats, keep_fights=recording_source is not None, **padding))
     ctx.record('clips_planned', candidate_count=len(events), clip_count=len(clips), music_peak_count=len(beats), duration=sum(c['duration'] for c in clips))
     if not clips:
         raise ValueError('当前时长或音乐余量不足以容纳候选片段，请增加时长或提前音乐起点。' if cfg['music'] else '当前时长不足以容纳候选片段，请增加目标时长。')

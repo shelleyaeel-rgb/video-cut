@@ -217,6 +217,33 @@ class ProjectStoreTests(unittest.TestCase):
             self.store.replace_automatic_markers(self.ident, [{'time': 20}, {'time': -1}])
         self.assertEqual(self.store.get_session(self.ident)['markers'][0]['id'], marker['id'])
 
+    def test_gap_starting_inside_visible_notification_does_not_count_the_same_kill_twice(self):
+        evidence = {'state': 'confirmed', 'evidence': [{'text': '击败 ViewClear'}]}
+        old = self.store.upsert_marker(self.ident, {**evidence, 'time': 26.48, 'end': 29.25})
+        self.seal()
+        result = self.store.replace_automatic_markers(self.ident, [
+            {**evidence, 'time': 27.7, 'end': 29.25},
+            {**evidence, 'time': 40., 'end': 41.}], keep_existing=True)
+        self.assertEqual([m['time'] for m in result['markers']], [26.48, 40.])
+        self.assertEqual(result['selection'][0], old['id'])
+
+    def test_automatic_gap_scan_keeps_unmatched_markers_and_review_choices(self):
+        missed = self.store.upsert_marker(self.ident, {'time': 2, 'state': 'confirmed'})
+        candidate = self.store.upsert_marker(self.ident, {'time': 10, 'end': 11, 'state': 'candidate'})
+        rejected = self.store.upsert_marker(self.ident, {'time': 15, 'state': 'rejected'})
+        self.store.update_selection(self.ident, [missed['id']])
+        self.seal()
+        result = self.store.replace_automatic_markers(self.ident, [
+            {'time': 10.1, 'end': 11.5, 'state': 'confirmed'},
+            {'time': 15.1, 'state': 'confirmed'}, {'time': 21, 'state': 'confirmed'}], keep_existing=True)
+        markers = {m['id']: m for m in result['markers']}
+        self.assertEqual(len(markers), 4)
+        self.assertEqual(markers[candidate['id']]['state'], 'confirmed')
+        self.assertEqual((markers[candidate['id']]['time'], markers[candidate['id']]['end']), (10., 11.5))
+        self.assertEqual(markers[rejected['id']]['state'], 'rejected')
+        self.assertEqual(result['selection'], [missed['id']])
+        self.assertEqual(result['rescan_summary']['new_unselected'], 1)
+
     def test_rescan_does_not_promote_rejected_or_uncertain_markers(self):
         self.seal()
         result = self.store.replace_automatic_markers(self.ident, [

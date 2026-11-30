@@ -12,7 +12,7 @@ from videocut.recording import RecordingManager
 
 METADATA = {'duration': 12., 'width': 1920, 'height': 1080,
             'audio_tracks': [{'index': 0, 'title': 'System audio'}]}
-OPTIONS = {'source': {'kind': 'window', 'id': 'fixture-window'}, 'audio': True, 'fps': 60}
+OPTIONS = {'source': {'kind': 'window', 'id': 'fixture-window'}, 'audio': True, 'fps': 60, 'auto_montage': False}
 
 
 class FakeHotkey:
@@ -276,6 +276,71 @@ class RecordingLifecycleTests(unittest.TestCase):
         self.assertTrue(backend.stop_calls)
         with self.assertRaisesRegex(ValueError, '关闭'):
             manager.start(OPTIONS)
+
+    def test_stop_seals_once_fills_gaps_and_exports_without_a_browser(self):
+        manager, backend = self.manager()
+        in_scan, release = threading.Event(), threading.Event()
+        def scan(path, ctx, intervals):
+            self.assertEqual(path, backend.path)
+            self.assertEqual(intervals[0]['start'], 7)
+            in_scan.set()
+            self.assertTrue(release.wait(4))
+            return {'state': 'complete', 'gaps': [], 'markers': [
+                {'time': 8, 'end': 9, 'event_types': ['kill'], 'state': 'confirmed'}]}
+
+        result = {'output': str(self.root / 'movie.mp4'), 'duration': 8, 'clips': [{}]}
+        with patch('videocut.realtime.scan_recording', side_effect=scan), \
+                patch('videocut.pipeline.generate', return_value=result) as render:
+            ident = manager.start({**OPTIONS, 'auto_montage': {'color_filter': 'contrast'}})['session_id']
+            self.wait_state(manager, 'recording')
+            manager.manual_marker()
+            backend.on_sample(None, 5., {})
+            manager.detector.on_gap({'start': 7, 'end': 10})
+            manager.stop()
+            self.assertTrue(in_scan.wait(4))
+            self.assertEqual(manager.status()['state'], 'processing')
+            manager.stop()
+            with self.assertRaises(ValueError):
+                manager.start(OPTIONS)
+            release.set()
+            self.assertTrue(manager.finished.wait(4))
+            render.assert_called_once()
+            spec = render.call_args.args[0]
+            self.assertEqual((spec['color_filter'], spec['effect_preset']), ('contrast', 'light'))
+            source = render.call_args.kwargs['recording_source']
+            self.assertEqual(len(source.selected_ids), 3)
+            session = self.store.get_session(ident)
+            self.assertEqual(session['state'], 'ready')
+            self.assertEqual(session['auto_montage']['output'], result['output'])
+
+    def test_no_marks_and_render_failure_keep_sealed_project_editable(self):
+        for add_marker, expected in [(False, 'empty'), (True, 'failed')]:
+            with self.subTest(expected=expected), patch('videocut.pipeline.generate', side_effect=ValueError('BGM 已移动')) as render:
+                manager, _ = self.manager()
+                options = {**OPTIONS, 'detect': False}
+                del options['auto_montage']  # Ordinary starts enable automatic export.
+                ident = manager.start(options)['session_id']
+                self.wait_state(manager, 'recording')
+                if add_marker:
+                    manager.manual_marker()
+                manager.stop()
+                self.assertTrue(manager.finished.wait(4))
+                session = self.store.get_session(ident)
+                self.assertTrue(Path(session['source']['path']).is_file())
+                self.assertEqual(session['state'], 'ready')
+                self.assertEqual(session['auto_montage']['state'], expected)
+                self.assertEqual(render.call_count, int(add_marker))
+                self.assertEqual(len(session['markers']), int(add_marker))
+
+    def test_interrupted_montage_recovers_without_downgrading_the_recording(self):
+        source = self.root / 'source.mkv'
+        source.write_bytes(b'fixture')
+        ident = self.store.create_session(source_path=source)['id']
+        self.store.finalize_asset(ident, metadata=METADATA, montage_pending=True)
+        self.manager()
+        session = self.store.get_session(ident)
+        self.assertEqual(session['state'], 'ready')
+        self.assertEqual(session['auto_montage']['state'], 'interrupted')
 
 
 if __name__ == '__main__':

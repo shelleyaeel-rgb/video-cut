@@ -15,12 +15,28 @@ import time
 import uuid
 
 from . import logs
-from .media import Context, ffmpeg_args, probe, run
+from .media import Cancelled, Context, ffmpeg_args, local_file, probe, run
 from .paths import DATA_ROOT
 from .project_store import ProjectStore
 
 
-BUSY_STATES = {'starting', 'recording', 'stopping', 'finalizing'}
+CAPTURE_STATES = {'starting', 'recording', 'stopping', 'finalizing'}
+BUSY_STATES = CAPTURE_STATES | {'processing'}
+
+
+def montage_options(value):
+    if value is False:
+        return False
+    if not isinstance(value, dict):
+        raise ValueError('自动成片预设无效。')
+    from .pipeline import finite_number, visual_preset
+    preset, color = visual_preset(value)
+    music = value.get('music', '')
+    if not isinstance(music, str):
+        raise ValueError('请选择本机音乐文件。')
+    return {'music': str(local_file(music, audio=True)) if music.strip() else '',
+            'target': finite_number(value, 'target', 90, 5, 120),
+            'effect_preset': preset or 'light', 'color_filter': color}
 
 
 class RecordingLease:
@@ -123,6 +139,8 @@ class RecordingManager:
         self.closed = False
         self.gap_keys = set()
         self.store_failed = False
+        self.montage_ctx = None
+        self.montage_status = None
         # Only the owner of the cross-process recording lease may reconcile old
         # sessions. Opening another browser/server must not interrupt a recorder.
         try:
@@ -217,6 +235,8 @@ class RecordingManager:
                       'detection_state': self.detector_state, 'stats': dict(self.stats),
                       'warnings': list(self.warnings), 'error': self.error,
                       'hotkey': bool(self.hotkey and self.hotkey.available)}
+            if self.montage_status is not None:
+                result['auto_montage'] = dict(self.montage_status)
         try:
             result['elapsed_seconds'] = max(0., float(backend.current_time())) if backend else float(result['stats'].get('duration_seconds', 0))
         except Exception:
@@ -238,7 +258,8 @@ class RecordingManager:
         source = options.get('source')
         if not isinstance(source, dict) or source.get('kind') not in ('window', 'monitor') or not source.get('id'):
             raise ValueError('请先选择录制窗口。')
-        options = {**options, 'width': 1920, 'height': 1080, 'sample_fps': 15}
+        options = {**options, 'width': 1920, 'height': 1080, 'sample_fps': 15,
+                   'auto_montage': montage_options(options.get('auto_montage', {}))}
         with self.lock:
             if self.closed:
                 raise ValueError('应用正在关闭。')
@@ -260,6 +281,7 @@ class RecordingManager:
                 raise
             self.current, self.state = ident, 'starting'
             self.stats, self.warnings, self.error = {}, [], None
+            self.montage_status = None
             self.gap_keys.clear()
             self.store_failed = False
             self.detector_state = 'warming' if options.get('detect', True) else 'disabled'
@@ -278,7 +300,7 @@ class RecordingManager:
             # a later session, even if a backend cannot cancel a blocked callback.
             def dispatch(*args):
                 with self.lock:
-                    if self.current == session_id and self.state in BUSY_STATES:
+                    if self.current == session_id and self.state in CAPTURE_STATES:
                         return callback(*args)
             return dispatch
 
@@ -347,7 +369,8 @@ class RecordingManager:
                 raise RuntimeError('录制文件没有有效画面，请从历史录制中恢复。')
             if options.get('audio', True) and not metadata['audio_tracks']:
                 self._warn('录像已保存，但未发现声音轨道。')
-            self.store.finalize_asset(self.current, source_path, metadata)
+            self.store.finalize_asset(self.current, source_path, metadata,
+                                      montage_pending=options['auto_montage'] is not False)
             if self.store_failed:
                 self.detector_state = 'needs_rescan'
             if not options.get('detect', True) or self.detector_state in ('failed', 'needs_rescan'):
@@ -383,14 +406,77 @@ class RecordingManager:
             self.detector = None
             self.backend = None
             self._persist(self.store.update_session, self.current, warnings=list(self.warnings))
+            try:
+                if terminal_state == 'ready' and options['auto_montage'] is not False:
+                    self._finish_montage(session_id, options)
+            finally:
+                with self.lock:
+                    self.lease.release()
+                    self.state = terminal_state
+                    self.finished.set()
+
+    def _finish_montage(self, session_id, options):
+        offset, span = 0, 40
+
+        def progress(stage, percent, detail):
             with self.lock:
-                self.lease.release()
-                self.state = terminal_state
-                self.finished.set()
+                self.montage_status = {'state': 'running', 'stage': stage, 'detail': detail,
+                                       'progress': round(offset + span * percent / 100, 1)}
+
+        ctx = Context(progress)
+        with self.lock:
+            self.state = 'processing'
+            self.montage_ctx = ctx
+            progress('整理已保存录像', 0, '')
+            if self.closed:
+                ctx.cancel()
+        try:
+            ctx.check()
+            session = self.store.get_session(session_id)
+            ranges = session['coverage']
+            has_live = any(m.get('source') != 'manual' and m.get('state') == 'confirmed'
+                           for m in session['markers'])
+            if options.get('detect', True) and (ranges or not has_live):
+                from .realtime import scan_recording
+                try:
+                    report = scan_recording(session_source(session), ctx, intervals=ranges if has_live else None)
+                    ctx.check()
+                    if report.get('state') != 'complete' or report.get('gaps'):
+                        raise RuntimeError('提示区补查未完整结束。')
+                    self.store.replace_automatic_markers(session_id, report['markers'], keep_existing=True)
+                except Cancelled:
+                    raise
+                except Exception as exc:
+                    if not session['selection']:
+                        raise
+                    self._warn(f'自动补查未完成，已按现有标记出片：{exc}')
+                    logs.failure('runtime', 'auto_montage_rescan_failed', exc, session_id=session_id)
+                offset, span = 40, 60
+            else:
+                offset, span = 0, 100
+            spec, source = self.store.build_generation_spec(session_id, mode='montage')
+            if source.selected_ids:
+                from .pipeline import generate
+                result = generate(spec, ctx, recording_source=source)
+                outcome = {'state': 'complete', 'output': result['output'], 'duration': result['duration'],
+                           'clip_count': len(result['clips']), 'warnings': result.get('warnings', [])}
+            else:
+                outcome = {'state': 'empty', 'message': '没有可用的高光标记，原片已保存，可在工程中补标后导出。'}
+        except Cancelled:
+            outcome = {'state': 'interrupted', 'message': '自动成片已中断，可从工程重新导出。'}
+        except Exception as exc:
+            logs.failure('tasks', 'auto_montage_failed', exc, session_id=session_id)
+            outcome = {'state': 'failed', 'message': f'原片已保存，自动成片失败：{exc}'}
+        finally:
+            with self.lock:
+                self.montage_ctx = None
+        self._persist(self.store.update_session, session_id, auto_montage=outcome, warnings=list(self.warnings))
+        with self.lock:
+            self.montage_status = outcome
 
     def stop(self):
         with self.lock:
-            if self.state in BUSY_STATES:
+            if self.state in CAPTURE_STATES:
                 self.stop_requested.set()
                 if self.state == 'recording':
                     self.state = 'stopping'
@@ -410,6 +496,8 @@ class RecordingManager:
         with self.lock:
             self.closed = True
             self.stop_requested.set()
+            if self.montage_ctx:
+                self.montage_ctx.cancel()
         if self.worker and self.worker is not threading.current_thread():
             self.worker.join(90)
             if self.worker.is_alive():

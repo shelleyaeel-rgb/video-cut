@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from videocut.edit import plan_collection
+from videocut.edit import plan_clips, plan_collection
 from videocut.media import ffmpeg_args, probe, run
 from videocut.pipeline import generate, render_clip, validate
 from videocut.project_store import ProjectStore
@@ -24,6 +24,8 @@ class CollectionPlanningTests(unittest.TestCase):
             self.assertEqual(validate({'video': 'source.mp4', 'strength': .9})['strength'], .9)
             with self.assertRaisesRegex(ValueError, '特效'):
                 validate({'video': 'source.mp4', 'effect_preset': 'unknown'})
+            with self.assertRaisesRegex(ValueError, '滤镜'):
+                validate({'video': 'source.mp4', 'color_filter': 'unknown'})
 
     def test_all_selected_events_survive_more_than_ninety_seconds(self):
         events = [event(time, time+.5) for time in range(10, 211, 10)]
@@ -39,6 +41,34 @@ class CollectionPlanningTests(unittest.TestCase):
         self.assertEqual(clips[0]['start'], 0)
         self.assertEqual(clips[0]['end'], 60.5)
         self.assertEqual(len(clips[0]['events']), len(events))
+
+    def test_recorded_montage_spends_budget_on_whole_confirmed_fight(self):
+        # Several tempting but unconfirmed prompts, a lone confirmed hit,
+        # then a confirmed chain that would cross the imported montage's cut.
+        events = [dict(event(t), state='needs_review') for t in (4, 5, 6, 7)]
+        events += [dict(event(t, t+.5), state='confirmed') for t in (22, 40, 43, 46)]
+        clips = plan_clips(events, 60, 13.5, keep_fights=True)
+        self.assertEqual(len(clips), 1)
+        self.assertEqual([item['time'] for item in clips[0]['events']], [40, 43, 46])
+        self.assertEqual((clips[0]['start'], clips[0]['end']), (35., 48.5))
+
+    def test_recorded_fight_over_budget_keeps_dense_run_with_context(self):
+        events = [event(t, t+.25) for t in (10, 16, 22, 23, 24, 30, 36)]
+        clips = plan_clips(events, 60, 5, [2.3], keep_fights=True)
+        self.assertEqual(len(clips), 1)
+        shot = clips[0]
+        self.assertEqual([item['time'] for item in shot['events']], [22, 23, 24])
+        self.assertEqual(shot['duration'], 5.)
+        self.assertLessEqual(shot['start'], 21.5)
+        self.assertGreaterEqual(shot['end'], 24.5)
+
+    def test_recorded_montage_honors_padding_and_the_last_partial_frame(self):
+        shot, = plan_clips([event(30)], 80, 50, pre=14, post=7, keep_fights=True)
+        self.assertEqual((shot['start'], shot['end']), (16, 37))
+        shot, = plan_clips([event(10.005)], 10.01, 20, keep_fights=True)
+        self.assertEqual(shot['end'], 10.01)
+        self.assertEqual(shot['events'][0]['time'], 10.005)
+        self.assertLess(shot['tail_padding'], 1/30)
 
     def test_first_and_last_partial_frame_markers_stay_inside_source(self):
         clips = plan_collection([event(.001), event(9.999)], 10.01, pre=0, post=0)
@@ -96,17 +126,19 @@ class RecordingRenderIntegrationTests(unittest.TestCase):
             for time in (3.3, 9.6):
                 store.upsert_marker(session['id'], {'time': time, 'end': time+.4, 'source': 'manual'})
             store.finalize_asset(session['id'], metadata=probe(video))
-            spec, source = store.build_generation_spec(session['id'], {'target': 5, 'effect_preset': 'impact'})
+            spec, source = store.build_generation_spec(session['id'], {'target': 5, 'effect_preset': 'impact',
+                                                                       'color_filter': 'contrast'})
             with patch('videocut.pipeline.ROOT', root), patch('videocut.pipeline.detect_events', side_effect=AssertionError('must not rescan')), patch('videocut.pipeline.render_clip', wraps=render_clip) as render:
                 collection = generate(spec, recording_source=source)
                 self.assertGreater(collection['duration'], 10)
                 self.assertEqual(len(collection['clips']), 1)
                 self.assertEqual(collection['selected_event_count'], 2)
                 self.assertEqual(collection['settings']['strength'], 0)
+                self.assertEqual(collection['settings']['color_filter'], 'original')
                 self.assertEqual(collection['recording']['mode'], 'collection')
                 run(ffmpeg_args()+['-i', collection['output'], '-f', 'null', '-'])
                 self.assertTrue(probe(collection['output'])['audio_tracks'])
-                spec, source = store.build_generation_spec(session['id'], {'target': 5, 'strength': .5,
+                spec, source = store.build_generation_spec(session['id'], {'target': 5, 'strength': .5, 'color_filter': 'contrast',
                                                                           'music': str(video)}, mode='montage')
                 montage = generate(spec, recording_source=source)
                 self.assertLessEqual(montage['duration'], 5.15)
@@ -114,6 +146,7 @@ class RecordingRenderIntegrationTests(unittest.TestCase):
                 for call in render.call_args_list:
                     self.assertEqual(call.args[0]['video'], video.resolve())
                 self.assertEqual(montage['settings']['video'], str(video.resolve()))
+                self.assertEqual(montage['settings']['color_filter'], 'contrast')
                 run(ffmpeg_args()+['-i', montage['output'], '-f', 'null', '-'])
 
 

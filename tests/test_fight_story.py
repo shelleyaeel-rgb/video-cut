@@ -1,6 +1,6 @@
 import unittest
 
-from videocut.fight_story import plan_fight_story, source_to_output
+from videocut.fight_story import plan_fast_finish, plan_fight_story, source_to_output
 
 
 def markers(times):
@@ -72,6 +72,57 @@ class FightStoryTests(unittest.TestCase):
                          [(c['start'], c['end']) for c in original])
         self.assertAlmostEqual(sum(c['duration'] for c in original), sum(c['duration'] for c in adjusted))
         self.assertEqual(plan_fight_story(events, 70, 36., beats=['bad', float('inf'), 1.]), original)
+
+
+class FastFinishTests(unittest.TestCase):
+    def test_four_kills_stay_fast_then_only_the_last_fifth_slows(self):
+        events = markers([25.25, 27., 28.25, 30., 100., 106.])
+        clips = plan_fast_finish(events, 140., 36.)
+        self.assertEqual([c['phase'] for c in clips], ['approach', 'action', 'aftermath'])
+        for c in clips[:2]:
+            self.assertAlmostEqual(c['playback_rate'], 1.15)
+        self.assertEqual([e['time'] for e in clips[1]['events']], [25.25, 27., 28.25, 30.])
+        self.assertGreater(clips[-1]['start'], 30.)
+        self.assertAlmostEqual(clips[-1]['playback_rate'], .5)
+        self.assertLessEqual(clips[-1]['duration'], min(2.8, sum(c['duration'] for c in clips)/5))
+        self.assertTrue(clips[-1]['story_final'])
+        playback = 0.
+        for i, c in enumerate(clips):
+            self.assertAlmostEqual(c['output_start'], playback)
+            self.assertAlmostEqual(source_to_output(c, c['end']), playback + c['duration'])
+            self.assertAlmostEqual(c['duration'] * 30, round(c['duration'] * 30))
+            if i:
+                self.assertAlmostEqual(clips[i-1]['end'], c['start'])
+            playback += c['duration']
+        self.assertLessEqual(playback, 36.)
+
+    def test_source_only_timing_even_when_soundtrack_beats_change(self):
+        events = markers([5., 6.8, 8., 9.5])
+        plain = plan_fast_finish(events, 14., 8.)
+        self.assertEqual(plan_fast_finish(events, 14., 8., beats=[.5, 1., 3.72, 5.5, 7.9]), plain)
+        self.assertTrue(all(c['beat_shift'] == 0. for c in plain))
+
+    def test_edges_preserve_the_last_source_event_and_budget(self):
+        for times, length, target, options in [
+            ([0.], 10., 5., {}), ([0., 1., 2.], 2.01, 5., {}),
+            ([8.993], 9., 5., {}), ([0.], 1e-8, .1, {}),
+            ([0., .03], .04, .08, {}), ([4.12], 15., 5., {'pre': 0., 'post': 0.}),
+            ([3.5745997254562067], 10., .19967948917294734, {}),
+        ]:
+            with self.subTest(times=times):
+                clips = plan_fast_finish(markers(times), length, target, **options)
+                self.assertTrue(clips)
+                action = next(c for c in clips if c['phase']=='action')
+                self.assertTrue(action['events'])
+                self.assertLessEqual(sum(c['duration'] for c in clips), target + 1e-8)
+                for c in clips:
+                    self.assertGreater(c['end'], c['start'])
+                    self.assertLessEqual(c['end'], length)
+                    self.assertGreater(c['playback_rate'], 0.)
+                    if c['phase']=='aftermath':
+                        self.assertFalse(c['events'])
+                self.assertTrue(clips[-1]['story_final'])
+        self.assertEqual(plan_fast_finish([], 30., 10.), [])
 
 
 if __name__ == '__main__':

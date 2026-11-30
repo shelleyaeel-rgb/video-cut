@@ -20,13 +20,13 @@ function project(id='project-a', overrides={}) {
     selection:[`${id}-marker`], settings:{pre:5,post:2}, coverage:[], ...overrides};
 }
 
-function page({sessions=[project()], status={state:'idle',busy:false}, onRequest, storage=new Map()}={}) {
+function page({sessions=[project()], status={state:'idle',busy:false}, onRequest, storage=new Map(), preferences={}}={}) {
   const nodes = new Map(), requests = [], timers = new Map();
   const defaults = {'voice-mode':'keep','music-voice-mode':'keep','scan-scope':'all',
     'capture-audio':'system','capture-fps':'60','project-pre':'5','project-post':'2',
-    'capture-color-filter':'original','capture-effect-preset':'light','capture-target':'90','color-filter':'original',
+    'capture-color-filter':'original','capture-effect-preset':'fast_finish','capture-target':'90','color-filter':'original',
     'target':'90','strength':'.5','game-volume':'.65','music-volume':'.65','threshold':'.82',
-    'audio-track':'0','encoder':'cpu','effect-preset':'light'};
+    'audio-track':'0','encoder':'cpu','effect-preset':'fast_finish'};
   let nextTimer=0;
   function node(id, tag='div') {
     if (!nodes.has(id)) {
@@ -60,7 +60,7 @@ function page({sessions=[project()], status={state:'idle',busy:false}, onRequest
       requests.push({route,body});
       if(route==='/api/state')return response({profiles:[{id:'delta-auto',name:'Delta',kind:'delta_auto',templates:[]}],
         auto_detection:{available:true},active:null,version:'0.4.0',desktop:true,logs:{write_error:false},audio:{ready:true}});
-      if(route==='/api/preferences')return response({});
+      if(route==='/api/preferences') {if(body)Object.assign(preferences,body);return response(preferences);}
       if(route==='/api/update')return response({state:'idle',supported:true});
       if(route==='/api/client-error')return response({ok:true,logs:{write_error:false}});
       if(onRequest){const value=await onRequest(route,body);if(value!==undefined)return response(value);}
@@ -440,6 +440,7 @@ test('montage loads the server original and submits the project ID without clien
   await p.click('generate');
   const sent=p.requests.find(item=>item.route==='/api/recording/generate').body;
   assert.equal(sent.session_id,'project-a');assert.equal(sent.mode,'montage');
+  assert.equal(sent.options.effect_preset,'fast_finish');
   assert.equal(sent.events,undefined);assert.equal(sent.markers,undefined);assert.equal(sent.selected_ids,undefined);
   assert.ok(!p.requests.some(item=>item.route==='/api/test-profile'));
 });
@@ -452,7 +453,9 @@ test('changing the imported path clears the recording montage binding before gen
   p.node('video').value='C:/other-source.mp4';await p.node('video').handlers.input();
   assert.equal(vm.runInContext('recordingMontage',p.context),null);
   await p.click('generate');
-  assert.ok(p.requests.some(item=>item.route==='/api/generate'&&item.body.video==='C:/other-source.mp4'));
+  const imported=p.requests.find(item=>item.route==='/api/generate').body;
+  assert.equal(imported.video,'C:/other-source.mp4');
+  assert.equal(imported.effect_preset,'fast_finish');
   assert.ok(!p.requests.some(item=>item.route==='/api/recording/generate'));
 });
 
@@ -520,7 +523,7 @@ test('a refresh during processing displays server progress and opens the finishe
   assert.ok(!p.requests.some(item=>['/api/recording/start','/api/recording/generate'].includes(item.route)));
 });
 
-test('a fresh app restores the saved film, registered media and capture preset from history',async()=>{
+test('a fresh app restores saved media and capture options while the new editing default wins over history',async()=>{
   const preset={music:'D:/songs/saved.wav',color_filter:'contrast',effect_preset:'impact',target:38};
   const complete={state:'complete',output:'D:/outputs/saved.mp4',duration:15,clip_count:1};
   const saved=project('saved',{options:{auto_montage:preset},auto_montage:complete});
@@ -533,9 +536,33 @@ test('a fresh app restores the saved film, registered media and capture preset f
   assert.ok(p.node('auto-montage-output').textContent.includes(complete.output));
   assert.equal(p.node('capture-music').value,preset.music);
   assert.equal(p.node('capture-color-filter').value,preset.color_filter);
-  assert.equal(p.node('capture-effect-preset').value,preset.effect_preset);
+  assert.equal(p.node('capture-effect-preset').value,'fast_finish');
   assert.equal(Number(p.node('capture-target').value),preset.target);
   assert.ok(!p.requests.some(item=>item.route==='/api/recording/start'));
+});
+
+test('saving the editing default survives reload and applies to capture, import and a previous project',async()=>{
+  const preferences={encoder:'cpu'}, sessions=[project('saved',{options:{auto_montage:{effect_preset:'light'}}})];
+  const p=page({sessions,preferences});await settle();
+  assert.equal(p.node('capture-effect-preset').value,'fast_finish');
+  assert.equal(p.node('effect-preset').value,'fast_finish');
+  const edit=p.node('effect-preset'), capture=p.node('capture-effect-preset');
+  edit.value='fight_story';await edit.handlers.change();
+  assert.equal(preferences['default-effect-preset'],undefined);
+  capture.value='impact';await capture.handlers.change();await p.click('save-capture-default');
+  assert.deepEqual(preferences,{encoder:'cpu','default-effect-preset':'impact'});
+  assert.equal(edit.value,'fight_story');
+  const again=page({sessions,preferences});await settle();
+  assert.equal(again.node('capture-effect-preset').value,'impact');
+  assert.equal(again.node('effect-preset').value,'impact');
+  await again.open();await again.click('prepare-montage');
+  assert.equal(again.node('effect-preset').value,'impact');
+  assert.equal(again.node('strength').disabled,true);
+  again.node('effect-preset').value='fast_finish';await again.node('effect-preset').handlers.change();
+  await again.click('save-edit-default');
+  assert.equal(preferences['default-effect-preset'],'fast_finish');
+  assert.equal(again.node('capture-effect-preset').value,'fast_finish');
+  assert.equal(again.node('save-edit-default').textContent,'当前默认方案');
 });
 
 for(const [state,message] of [['empty','这场没有可用的高光'],['failed','自动成片失败，原片已保存']]){

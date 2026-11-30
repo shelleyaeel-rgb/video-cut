@@ -12,6 +12,7 @@ from .audio import mix_and_mux, prepare_audio, validate_modes, validate_tracks
 from .detect import AUTO_PROFILE_ID, detect_events, get_profile, select_events
 from .edit import music_peaks, plan_clips, plan_collection, unique_effect_events, write_impacts
 from .media import ROOT, Cancelled, Context, ffmpeg_args, local_file, probe, run
+from .preferences import DEFAULT_EFFECT_PRESET, EFFECT_PRESETS
 from .review import review_exclusions, review_signature
 from .timeline import RecordingSource
 
@@ -31,15 +32,17 @@ def visual_preset(spec):
     if color_filter not in ('original', 'contrast'):
         raise ValueError('请选择原色或对比增强滤镜。')
     preset = spec.get('effect_preset')
-    if preset is not None and preset not in ('none', 'light', 'impact', 'fight_story'):
+    if preset is not None and preset not in EFFECT_PRESETS:
         raise ValueError('请选择可用的特效风格。')
     return preset, color_filter
 
 
 def validate(spec):
     preset, color_filter = visual_preset(spec)
+    if preset is None and 'strength' not in spec:
+        preset = DEFAULT_EFFECT_PRESET
     if preset is not None:
-        spec = {**spec, 'strength': {'none': 0., 'light': .3, 'impact': .7, 'fight_story': .7}[preset]}
+        spec = {**spec, 'strength': {'none': 0., 'light': .3, 'impact': .7, 'fight_story': .7, 'fast_finish': 0.}[preset]}
     music_path = spec.get('music')
     music = local_file(music_path, audio=True) if music_path is not None and str(music_path).strip() else None
     cfg = {
@@ -96,9 +99,10 @@ def render_clip(cfg, meta, clip, dest, encoder, ctx):
     width, height = meta['width'], meta['height']
     ratio = min(1920/width, 1080/height, 1.)
     ow, oh = max(2, int(width*ratio)//2*2), max(2, int(height*ratio)//2*2)
-    if cfg.get('effect_preset') == 'fight_story':
+    if cfg.get('effect_preset') in ('fight_story', 'fast_finish'):
         from .story_picture import story_filters
-        filters = story_filters(clip, ow, oh, color_filter=cfg['color_filter'], final=clip.get('story_final', False))
+        filters = story_filters(clip, ow, oh, color_filter=cfg['color_filter'], final=clip.get('story_final', False),
+                                accent_hits=cfg['effect_preset'] == 'fight_story')
     else:
         filters = _standard_filters(cfg, clip, ow, oh)
     args = ffmpeg_args() + ['-ss', str(clip['start']), '-i', cfg['video'],
@@ -158,17 +162,21 @@ def generate(spec, ctx=None, ident=None, *, detection_cache=None, recording_sour
     if music_meta is not None and not music_meta['audio_tracks']:
         raise ValueError('BGM 文件没有音频轨道。')
     validate_tracks(cfg, meta)
-    story = cfg['effect_preset'] == 'fight_story'
+    fast_finish = cfg['effect_preset'] == 'fast_finish'
+    story = cfg['effect_preset'] in ('fast_finish', 'fight_story')
     target = min(37., cfg['target']) if story else cfg['target']
     budget = target
     warnings = []
     if music_meta is not None:
         available = music_meta['duration']-cfg['music_start']
-        if available < 1:
+        if available <= 0 or (not fast_finish and available < 1):
             raise ValueError('音乐起点已到末尾，请向前调整。')
-        budget = min(budget, available)
-        if available < target:
-            warnings.append('所选音乐余量较短，成片上限已按音乐长度缩短。')
+        if fast_finish:
+            cfg['music_play_duration'] = available
+        else:
+            budget = min(budget, available)
+            if available < target:
+                warnings.append('所选音乐余量较短，成片上限已按音乐长度缩短。')
     if cfg['profile'].get('kind') == 'demo':
         warnings.append('这是合成素材演示，检测结果不代表真实游戏准确率。')
     if meta['color_transfer'] in ('smpte2084', 'arib-std-b67'):
@@ -202,15 +210,19 @@ def generate(spec, ctx=None, ident=None, *, detection_cache=None, recording_sour
     unknown = sum(e.get('classification', 'unknown') == 'unknown' for e in events)
     if unknown and cfg['profile'].get('kind') != 'demo':
         warnings.append(f'{unknown} 个事件缺少明确的目标类型依据，已作为待确认保留。')
-    ctx.update('分析音乐节奏' if cfg['music'] else '规划剪辑镜头', 49, f'找到 {len(events)} 个候选事件')
-    beats = music_peaks(cfg['music'], cfg['music_start'], budget, ctx) if cfg['music'] else []
-    if cfg['music'] and not beats:
+    use_beats = bool(cfg['music']) and not fast_finish
+    ctx.update('分析音乐节奏' if use_beats else '规划剪辑镜头', 49, f'找到 {len(events)} 个候选事件')
+    beats = music_peaks(cfg['music'], cfg['music_start'], budget, ctx) if use_beats else []
+    if use_beats and not beats:
         warnings.append('没有稳定的音乐瞬态，按镜头原有节奏剪辑。')
     padding = ({'pre': recording_source.pre, 'post': recording_source.post}
                if recording_source is not None else
                {'pre': 3.2, 'post': .8} if cfg['profile'].get('kind') == 'demo' else {})
     if collection:
         clips = plan_collection(events, meta['duration'], **padding)
+    elif fast_finish:
+        from .fight_story import plan_fast_finish
+        clips = plan_fast_finish(events, meta['duration'], budget, **padding)
     elif story:
         from .fight_story import plan_fight_story
         clips = plan_fight_story(events, meta['duration'], budget, beats=beats, **padding)
@@ -218,7 +230,7 @@ def generate(spec, ctx=None, ident=None, *, detection_cache=None, recording_sour
         clips = plan_clips(events, meta['duration'], budget, beats, keep_fights=recording_source is not None, **padding)
     ctx.record('clips_planned', candidate_count=len(events), clip_count=len(clips), music_peak_count=len(beats), duration=sum(c['duration'] for c in clips))
     if not clips:
-        raise ValueError('当前时长或音乐余量不足以容纳候选片段，请增加时长或提前音乐起点。' if cfg['music'] else '当前时长不足以容纳候选片段，请增加目标时长。')
+        raise ValueError('当前时长或音乐余量不足以容纳候选片段，请增加时长或提前音乐起点。' if use_beats else '当前时长不足以容纳候选片段，请增加目标时长。')
     duration = sum(c['duration'] for c in clips)
     if collection:
         cfg['target'] = duration
@@ -226,7 +238,7 @@ def generate(spec, ctx=None, ident=None, *, detection_cache=None, recording_sour
         warnings.append('有效候选素材不足以填满目标时长，已输出较短集锦。')
     if not meta['audio_tracks']:
         if cfg['music']:
-            warnings.append('原片无音轨，成片使用 BGM 和效果音。')
+            warnings.append('原片无音轨，成片仅使用 BGM。' if fast_finish else '原片无音轨，成片使用 BGM 和效果音。')
         else:
             warnings.append('原片无音轨，成片仅使用效果音。' if cfg['strength'] else '原片无音轨，未添加 BGM 且效果音已关闭，成片为静音。')
     game_audio, music_audio, audio_report, audio_warnings = prepare_audio(cfg,meta,clips,duration,scratch,ctx)
@@ -251,7 +263,7 @@ def generate(spec, ctx=None, ident=None, *, detection_cache=None, recording_sour
     concat = scratch / 'concat.txt'
     concat.write_text(''.join(f"file '{p.name}'\n" for p in segments), encoding='utf-8')
     impacts = scratch / 'impacts.wav'
-    if story:
+    if cfg['effect_preset'] == 'fight_story':
         from .edit import write_story_accents
         write_story_accents(impacts, clips, duration)
     else:

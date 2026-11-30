@@ -8,10 +8,13 @@ import uuid
 from . import logs
 from .paths import DATA_ROOT
 
+DEFAULT_EFFECT_PRESET = 'fast_finish'
+EFFECT_PRESETS = ('fast_finish', 'fight_story', 'impact', 'light', 'none')
+
 RANGES = {'target': (5, 120), 'strength': (0, 1), 'game-volume': (0, 2),
           'music-volume': (0, 2), 'threshold': (.5, .99)}
 CHOICES = {'encoder': ('cpu', 'nvenc'), 'voice-mode': ('keep', 'game_track', 'reduce'),
-           'music-voice-mode': ('keep', 'instrumental')}
+           'music-voice-mode': ('keep', 'instrumental'), 'default-effect-preset': EFFECT_PRESETS}
 
 
 def validate(values):

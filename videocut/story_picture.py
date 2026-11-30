@@ -22,7 +22,7 @@ def _push(clip, frames):
     return '1+' + '+'.join(peaks)
 
 
-def story_filters(clip, width, height, *, color_filter='original', final=False):
+def story_filters(clip, width, height, *, color_filter='original', final=False, accent_hits=True):
     """Output exactly the planned 30 fps frames after seeking to clip['start']."""
     frames = max(1, round(clip['duration'] * 30))
     filters = [
@@ -42,7 +42,7 @@ def story_filters(clip, width, height, *, color_filter='original', final=False):
     else:
         filters.append(f'eq=contrast={contrast}:saturation=1.06:gamma_r=1.025:gamma_b=0.98')
 
-    zoom = _push(clip, frames)
+    zoom = _push(clip, frames) if accent_hits else None
     if zoom:
         # Fixed-size output; re-evaluate the centre against EACH frame's
         # zoom. Scaling a frame then cropping at a cached origin moves the HUD.

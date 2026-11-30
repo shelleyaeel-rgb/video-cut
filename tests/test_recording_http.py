@@ -76,6 +76,20 @@ class RecordingHttpTests(unittest.TestCase):
         self.recorder.start.assert_not_called()
         self.recorder.stop.assert_not_called()
 
+    def test_saved_preset_is_used_for_new_recordings_and_omitted_export_settings(self):
+        from videocut.preferences import Preferences
+        prefs = self.root / 'preferences.json'
+        self.app.preferences = Preferences(prefs)
+        self.assertEqual(self.request('/api/preferences', {'default-effect-preset': 'impact'})[0], 200)
+        self.app.preferences = Preferences(prefs)
+        self.request('/api/recording/start', {})
+        self.assertEqual(self.recorder.start.call_args.args[0]['auto_montage']['effect_preset'], 'impact')
+        self.assertEqual(self.app.with_default_preset({'target': 20})['effect_preset'], 'impact')
+        self.assertEqual(self.app.with_default_preset({'strength': .9}), {'strength': .9})
+        self.assertEqual(self.app.with_default_preset({'effect_preset': 'none'}), {'effect_preset': 'none'})
+        self.request('/api/recording/start', {'auto_montage': False})
+        self.assertIs(self.recorder.start.call_args.args[0]['auto_montage'], False)
+
     def test_saved_movie_gets_a_fresh_media_id(self):
         ident = self.session['id']
         self.store.update_session(ident, auto_montage={'state': 'complete', 'output': str(self.source)})

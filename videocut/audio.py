@@ -174,11 +174,13 @@ def mix_and_mux(concat, game, music, impacts, duration, cfg, destination, ctx):
     impact_index=2
     if music is not None:
         inputs += ['-i',music]
-        fade_start=max(0,duration-.5)
-        filters.append(f'[2:a]atrim=duration={duration},asetpts=PTS-STARTPTS,volume={cfg["music_volume"]},afade=t=in:d=0.15,afade=t=out:st={fade_start}:d=0.5[music]')
+        music_duration = min(duration, cfg.get('music_play_duration', duration))
+        fade = min(.5, music_duration)
+        fade_start = music_duration - fade
+        filters.append(f'[2:a]atrim=duration={music_duration},asetpts=PTS-STARTPTS,volume={cfg["music_volume"]},afade=t=in:d=0.15,afade=t=out:st={fade_start:.9f}:d={fade:.9f}[music]')
         sources += '[music]'
         impact_index=3
     inputs += ['-i',impacts]
-    finish = f',afade=t=out:st={max(0., duration-.32):.6f}:d=0.32' if cfg.get('effect_preset') == 'fight_story' else ''
+    finish = f',afade=t=out:st={max(0., duration-.32):.6f}:d=0.32' if cfg.get('effect_preset') in ('fight_story', 'fast_finish') else ''
     filters.append(f'{sources}[{impact_index}:a]amix=inputs={impact_index}:duration=first:normalize=0,alimiter=limit=0.95:level=0:latency=1{finish}[a]')
     run(ffmpeg_args()+inputs+['-filter_complex',';'.join(filters),'-map','0:v:0','-map','[a]','-c:v','copy','-c:a','aac','-b:a','192k','-ar','48000','-ac','2','-t',str(duration),'-movflags','+faststart',destination],ctx,900)

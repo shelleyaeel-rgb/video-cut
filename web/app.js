@@ -10,6 +10,10 @@ let updateState = {state:'idle', supported:false, message:'点击检查更新后
 const preferenceIds = ['target','strength','game-volume','music-volume','threshold','encoder','voice-mode','music-voice-mode'];
 const changedPreferences = new Set();
 let preferenceWrites = Promise.resolve();
+let defaultEffectPreset = 'fast_finish', savingDefaultPreset = false;
+const presetButtons = {'effect-preset':'save-edit-default','capture-effect-preset':'save-capture-default'};
+const changedPresets = new Set();
+const presetStrengths = {none:0, light:.3, impact:.7};
 let activeJobKind = null, testResult = null, testFrameVersion = 0, testFrameBusy = false;
 let profiles = [], templateControls = [], excludedEvents = new Set();
 let maskImage = null, maskErase = [], maskDrag = null, calibrationBusy = false, maskVersion = 0;
@@ -213,7 +217,7 @@ function testFrameControls(busy=!!activeJob) {
 }
 function setBusy(value) { const locked=value || recordingBusy; ['generate','demo','frame','pick-video','pick-music','video','music','profile','threshold','voice-mode','audio-track','game-audio-track','test-profile','test-near-frame','test-start','test-duration','scan-scope'].forEach(id => $(id).disabled = locked || calibrationBusy); musicSettings(locked); $('cancel').hidden = !value || activeJobKind==='profile_test'; $('test-cancel').hidden = !value || activeJobKind!=='profile_test'; calibrationControls(); templateControls.forEach(node=>node.disabled=locked || calibrationBusy || $('profile').value==='demo'); testFrameControls(locked); renderUpdate(); }
 function invalidateTest() {
-  if(recordingMontage && $('video').value.trim()!==recordingMontage.source.path){recordingMontage=null;if($('recording-montage-note'))$('recording-montage-note').hidden=true;$('profile-test-panel').hidden=false;$('strength').disabled=$('effect-preset')?.value==='fight_story';}
+  if(recordingMontage && $('video').value.trim()!==recordingMontage.source.path){recordingMontage=null;if($('recording-montage-note'))$('recording-montage-note').hidden=true;$('profile-test-panel').hidden=false;applyEffectPreset();}
   testResult = null; testFrameVersion++; testFrameBusy = false;
   excludedEvents.clear();reviewStatus();
   $('test-result').hidden = true; $('test-frame').hidden = true;
@@ -325,6 +329,7 @@ $('template-role').addEventListener('change',()=>{if($('template-role').value===
 $('voice-mode').addEventListener('change',voiceSettings);
 $('strength').addEventListener('input',() => {$('strength-value').textContent = Number($('strength').value)===0?'关闭':Number($('strength').value)<.4?'轻量':Number($('strength').value)<.8?'适中':'强烈';});
 $('generate').addEventListener('click',safe(async () => {
+  await startingPreferences;
   if (!$('video').value.trim()) throw new Error('请先选择录像，也可以使用合成演示素材。');
   if(!recordingMontage)requireDetection();
   if ($('voice-mode').value==='game_track' && $('game-audio-track').value==='') throw new Error('请先读取录像并手动选择独立游戏音轨。');
@@ -338,9 +343,10 @@ $('generate').addEventListener('click',safe(async () => {
       : {signature:testResult.review_signature,excluded:excluded.map(event=>[event.time,event.end])};
   }
   spec.color_filter=$('color-filter').value || 'original';
-  if ($('effect-preset')?.value==='fight_story') spec.effect_preset='fight_story';
+  const preset=$('effect-preset').value;
+  if(recordingMontage || usesSpeedPreset(preset) || presetStrengths[preset]===Number(spec.strength)) spec.effect_preset=preset;
   const job=recordingMontage
-    ? await api('/api/recording/generate',{session_id:recordingMontage.id,mode:'montage',options:{...spec,effect_preset:$('effect-preset')?.value || undefined}})
+    ? await api('/api/recording/generate',{session_id:recordingMontage.id,mode:'montage',options:spec})
     : await api('/api/generate',spec);
   $('result').hidden=true; $('result-video').pause(); $('result-video').hidden=true; $('empty-preview').hidden=false; startPolling(job.id,'generate');
 }));
@@ -483,9 +489,52 @@ $('quit-app').addEventListener('click', safe(async () => {
   renderUpdate();
 }));
 function strengthLabel() {$('strength-value').textContent = Number($('strength').value)===0?'关闭':Number($('strength').value)<.4?'轻量':Number($('strength').value)<.8?'适中':'强烈';}
+function usesSpeedPreset(preset) { return preset==='fight_story' || preset==='fast_finish'; }
+function applyEffectPreset(setStrength=false) {
+  const preset=$('effect-preset').value;
+  if(setStrength && Object.hasOwn(presetStrengths,preset)) $('strength').value=presetStrengths[preset];
+  $('strength').disabled=!!recordingMontage || usesSpeedPreset(preset);
+  $('effect-strength-settings').hidden=usesSpeedPreset(preset);
+  strengthLabel();
+}
+function refreshDefaultButtons() {
+  for(const [selectId,buttonId] of Object.entries(presetButtons)) {
+    const select=$(selectId), button=$(buttonId), current=select.value===defaultEffectPreset;
+    button.textContent=current?'当前默认方案':'设为默认方案';
+    button.disabled=current || select.disabled || savingDefaultPreset;
+  }
+  $('capture-fast-finish-hint').hidden=$('capture-effect-preset').value!=='fast_finish';
+  $('edit-fast-finish-hint').hidden=$('effect-preset').value!=='fast_finish';
+}
+function restoreDefaultPreset() {
+  for(const id of Object.keys(presetButtons)) if(!changedPresets.has(id)) $(id).value=defaultEffectPreset;
+  applyEffectPreset(!changedPresets.has('effect-preset'));
+  refreshDefaultButtons();
+}
+for(const [selectId,buttonId] of Object.entries(presetButtons)) {
+  $(selectId).addEventListener('change',()=>{
+    changedPresets.add(selectId);
+    if(selectId==='effect-preset') applyEffectPreset(true);
+    refreshDefaultButtons();
+  });
+  $(buttonId).addEventListener('click',safe(async()=>{
+    await startingPreferences;
+    const preset=$(selectId).value;
+    if(savingDefaultPreset || preset===defaultEffectPreset) return;
+    savingDefaultPreset=true;refreshDefaultButtons();
+    try {
+      await api('/api/preferences',{'default-effect-preset':preset});
+      defaultEffectPreset=preset;
+      if($(selectId).value===preset) changedPresets.delete(selectId);
+      restoreDefaultPreset();
+    } finally { savingDefaultPreset=false;refreshDefaultButtons(); }
+  }));
+}
 async function loadPreferences() {
   const saved = await api('/api/preferences');
   for (const id of preferenceIds) if (saved[id] !== undefined && !changedPreferences.has(id)) $(id).value = String(saved[id]);
+  defaultEffectPreset=saved['default-effect-preset'] || 'fast_finish';
+  restoreDefaultPreset();
   voiceSettings(); musicSettings(); strengthLabel();
 }
 preferenceIds.forEach(id => $(id).addEventListener('change', async () => {
@@ -504,4 +553,5 @@ preferenceIds.forEach(id => $(id).addEventListener('change', async () => {
 logStatus();
 voiceSettings();
 musicSettings();
-safe(async () => {const state=await refreshProfiles();if(state.active && !state.active_kind?.startsWith('recording_') && state.active_recording_mode!=='collection')startPolling(state.active);await loadPreferences();await readUpdate();})();
+const startingPreferences=safe(loadPreferences)();
+safe(async () => {const state=await refreshProfiles();if(state.active && !state.active_kind?.startsWith('recording_') && state.active_recording_mode!=='collection')startPolling(state.active);await startingPreferences;await readUpdate();})();

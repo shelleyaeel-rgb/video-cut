@@ -57,6 +57,24 @@ def _context_frames(source_counts, rates, budget):
     return source, output
 
 
+def _story_inputs(events, source_duration, target, pre, post):
+    try:
+        source_duration, target, pre, post = map(float, (source_duration, target, pre, post))
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if not all(math.isfinite(v) for v in (source_duration, target, pre, post)):
+        return None
+    if source_duration <= 0 or target <= 0 or min(pre, post) < 0:
+        return None
+    budget = math.floor(min(target, 37.) * FPS + 1e-9)
+    # Reuse the collection planner's source bounds, normalization and event-ID deduplication.
+    ranges = plan_collection(events, source_duration, pre=0, post=0, fps=FPS)
+    events = [event for clip in ranges for event in clip['events']]
+    if not events or budget < 1:
+        return None
+    return events, source_duration, budget, pre, post
+
+
 def plan_fight_story(events, source_duration, target, *, pre=5., post=2., beats=()):
     """Pick one tight engagement; keep the aiming, firing and recovery in source order.
 
@@ -64,20 +82,10 @@ def plan_fight_story(events, source_duration, target, *, pre=5., post=2., beats=
     also on that grid except for a possible partial frame at the end of the file.
     The preset caps its running time at 37 seconds. Shorter material can end early.
     """
-    try:
-        source_duration, target, pre, post = map(float, (source_duration, target, pre, post))
-    except (ValueError, TypeError, OverflowError):
+    inputs = _story_inputs(events, source_duration, target, pre, post)
+    if inputs is None:
         return []
-    if not all(math.isfinite(v) for v in (source_duration, target, pre, post)):
-        return []
-    if source_duration <= 0 or target <= 0 or min(pre, post) < 0:
-        return []
-    budget = math.floor(min(target, 37.) * FPS + 1e-9)
-    # Reuse the collection planner's source bounds, normalization and event-ID deduplication.
-    ranges = plan_collection(events, source_duration, pre=0, post=0, fps=FPS)
-    events = [event for clip in ranges for event in clip['events']]
-    if not events or budget < 1:
-        return []
+    events, source_duration, budget, pre, post = inputs
     first, last = _fight_window(events, budget)
     source_frames = max(last + 1, math.ceil(source_duration * FPS - 1e-9))
     lead = min(round(min(pre, 1.1) * FPS), int(budget * .08))
@@ -130,5 +138,62 @@ def plan_fight_story(events, source_duration, target, *, pre=5., post=2., beats=
                       'events': [e for e in events if start <= e['time'] < end]})
         source_cursor += source_count
         output_cursor += output_count
+    clips[-1]['story_final'] = True
+    return clips
+
+
+def plan_fast_finish(events, source_duration, target, *, pre=5., post=2., beats=()):
+    """Play through a single fight at 1.15x, slowing only its short closing moment.
+
+    Music plays on a separate clock. The optional beats argument is intentionally
+    ignored so changing the soundtrack cannot move shots or their speed boundary.
+    """
+    inputs = _story_inputs(events, source_duration, target, pre, post)
+    if inputs is None:
+        return []
+    events, source_duration, budget, pre, post = inputs
+    first_frame, last_frame = _fight_window(events, budget)
+    first = next(e['time'] for e in events if math.floor(e['time'] * FPS) == first_frame)
+    last = max(e['time'] for e in events if math.floor(e['time'] * FPS) == last_frame)
+    # A later marked shot belongs to another window and must never get slowed
+    # merely because it would fit inside this engagement's outro.
+    limit = next((e['time'] for e in events if e['time'] > last), source_duration)
+    fast_step = 1.15 / FPS
+    finish = min(limit, last + min(.2, post) + 1 / FPS)
+    # In footage beginning with an immediate hit, align the cut to the first
+    # output clock so that a fractional first source frame doesn't alter speed.
+    if first < fast_step:
+        finish = min(limit, max(1, math.ceil(finish / fast_step - 1e-9)) * fast_step)
+
+    required = max(1, math.ceil((finish - first) / fast_step - 1e-9))
+    if required > budget:
+        finish = min(finish, first + budget * fast_step)
+        required = budget
+    desired_start = max(0., first - min(7., 1.4 * pre))
+    fast_frames = min(budget, max(required, math.floor((finish - desired_start) / fast_step + 1e-9)))
+    # At 0.5x each extra output frame consumes half a source frame.
+    # Keep recovery to at most a fifth of the final movie and 2.8 seconds.
+    tail_frames = min(round(2.8 * FPS), fast_frames // 4,
+                      math.floor(min(post, limit - finish) * 2 * FPS + 1e-9),
+                      budget - required, budget // 5)
+    fast_frames = min(fast_frames, budget - tail_frames)
+    begin = min(first, max(0., finish - fast_frames * fast_step))
+    actual_step = (finish - begin) / fast_frames
+    # Keep the first shot and a little of its lead in the action phase. Splitting
+    # here changes neither playback speed nor the source/audio timeline.
+    approach = max(0, math.floor((first - min(pre, .8) - begin) / actual_step))
+    split = min(first, begin + approach * actual_step)
+    phases = [('approach', begin, split, approach),
+              ('action', split, finish, fast_frames - approach),
+              ('aftermath', finish, min(limit, finish + tail_frames * .5 / FPS), tail_frames)]
+    clips, cursor = [], 0
+    for phase, start, end, frames in phases:
+        if frames == 0:
+            continue
+        duration = frames / FPS
+        clips.append({'phase': phase, 'start': start, 'end': end, 'source_duration': end-start,
+                      'duration': duration, 'output_start': cursor / FPS, 'playback_rate': (end-start)/duration,
+                      'beat_shift': 0., 'events': [e for e in events if start <= e['time'] < end]})
+        cursor += frames
     clips[-1]['story_final'] = True
     return clips

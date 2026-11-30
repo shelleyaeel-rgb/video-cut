@@ -17,6 +17,7 @@ import uuid
 from . import logs
 from .media import Cancelled, Context, ffmpeg_args, local_file, probe, run
 from .paths import DATA_ROOT
+from .preferences import DEFAULT_EFFECT_PRESET
 from .project_store import ProjectStore
 
 
@@ -37,7 +38,7 @@ def montage_options(value):
         raise ValueError('请选择本机音乐文件。')
     return {'music': str(local_file(music, audio=True)) if music.strip() else '',
             'target': finite_number(value, 'target', 90, 5, 120),
-            'effect_preset': preset or 'light', 'color_filter': color}
+            'effect_preset': preset or DEFAULT_EFFECT_PRESET, 'color_filter': color}
 
 
 class RecordingLease:

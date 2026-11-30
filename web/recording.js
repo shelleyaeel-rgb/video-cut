@@ -45,6 +45,7 @@
     if (!hint.hidden && hint.textContent!==instruction) hint.textContent=instruction;
     $('capture-montage-settings').hidden = !$('capture-auto-montage').checked;
     ['capture-music','pick-capture-music','capture-target','capture-color-filter','capture-effect-preset'].forEach(id => $(id).disabled=busy || !!activeJob || !$('capture-auto-montage').checked);
+    refreshDefaultButtons();
     const editable = selected?.state==='ready' && !busy && !activeJob;
     ['save-project-selection','add-project-marker','export-collection','prepare-montage','rescan-recording','project-pre','project-post','project-marker-time','review-position','review-from-time','missed-event-type'].forEach(id=>$(id).disabled=!editable);
     $('review-prev').disabled=!editable || !review || review.start<=0;
@@ -112,7 +113,6 @@
     if (preset && typeof preset==='object') {
       $('capture-music').value=preset.music || '';
       $('capture-target').value=preset.target ?? 90;
-      $('capture-effect-preset').value=preset.effect_preset || 'light';
       $('capture-color-filter').value=preset.color_filter || 'original';
     }
   }
@@ -350,6 +350,7 @@
   }));
   $('refresh-recordings').addEventListener('click',safe(refreshSessions));
   $('start-recording').addEventListener('click',safe(async()=>{
+    await startingPreferences;
     const source=captureSource();if(!source)throw new Error('请先选择录制来源。');
     pending=true;controls();
     try{await api('/api/recording/start',{source,audio:$('capture-audio').value==='system',fps:Number($('capture-fps').value),detect:$('capture-detect').checked,encoder:'auto',auto_montage:capturePreset()});renderStatus(await api('/api/recording'));await refreshSessions();}
@@ -380,12 +381,18 @@
   $('rescan-recording').addEventListener('click',safe(async()=>{await saveChangedSelection();await runProjectJob('/api/recording/rescan',{session_id:selected.id},'rescan');}));
   $('cancel-project-job').addEventListener('click',safe(async()=>{if(projectJob)await api('/api/cancel',{id:projectJob.id});}));
   $('prepare-montage').addEventListener('click',safe(async()=>{
-    await saveSelection();recordingMontage=selected;
+    await startingPreferences;
+    await saveSelection();
+    if(recordingMontage?.id!==selected.id) {
+      $('effect-preset').value=selected.settings?.effect_preset || defaultEffectPreset;
+      if(selected.settings?.effect_preset) changedPresets.add('effect-preset');
+      else changedPresets.delete('effect-preset');
+    }
+    recordingMontage=selected;
     const preset=selected.options?.auto_montage;
     if (preset && typeof preset==='object') {
       $('music').value=preset.music || '';
       $('target').value=preset.target ?? 90;
-      $('effect-preset').value=preset.effect_preset || 'light';
       $('color-filter').value=preset.color_filter || 'original';
       $('music-info').textContent=preset.music ? '已载入本次录制的背景音乐。' : '';
       musicSettings();
@@ -394,15 +401,9 @@
     $('recording-montage-note').hidden=false;$('recording-montage-note').textContent=`使用录制工程的 ${checked.size} 处已选标记，可直接选择音乐和特效，不必重新扫描。`;
     $('profile-test-panel').hidden=true;$('generation-hint').textContent='从已选高光按目标时长精选，并直接读取原片生成混剪。';
     workspace(false);
-    applyEffectPreset();
+    applyEffectPreset(true);
+    refreshDefaultButtons();
   }));
-  function applyEffectPreset() {
-    const preset=$('effect-preset').value;
-    $('strength').value=({none:0,light:.3,impact:.7,fight_story:.7})[preset];
-    $('strength').disabled=!!recordingMontage || preset==='fight_story';
-    strengthLabel();
-  }
-  $('effect-preset').addEventListener('change',applyEffectPreset);
 
   async function tick() {
     if(appClosing)return;

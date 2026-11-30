@@ -375,7 +375,7 @@ class RecordingLifecycleTests(unittest.TestCase):
             self.assertTrue(manager.finished.wait(4))
             render.assert_called_once()
             spec = render.call_args.args[0]
-            self.assertEqual((spec['color_filter'], spec['effect_preset']), ('contrast', 'light'))
+            self.assertEqual((spec['color_filter'], spec['effect_preset']), ('contrast', 'fast_finish'))
             source = render.call_args.kwargs['recording_source']
             self.assertEqual(len(source.selected_ids), 3)
             session = self.store.get_session(ident)

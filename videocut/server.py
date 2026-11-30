@@ -32,7 +32,7 @@ from .pipeline import generate, validate
 from .profile_test import test_profile, validate_profile_test
 from .paths import RESOURCE_ROOT, worker_command
 from .updater import UpdateManager
-from .preferences import Preferences
+from .preferences import DEFAULT_EFFECT_PRESET, Preferences
 
 
 class App:
@@ -68,7 +68,16 @@ class App:
         with self.lock:
             if self.closing or self.active:
                 raise ValueError('请先完成或取消当前任务后开始录制。')
+            montage = options.get('auto_montage', {})
+            if isinstance(montage, dict):
+                options = {**options, 'auto_montage': self.with_default_preset(montage)}
             return self.recording.start(options)
+
+    def with_default_preset(self, options):
+        if not isinstance(options, dict) or 'effect_preset' in options or 'strength' in options:
+            return options
+        preset = self.preferences.get().get('default-effect-preset', DEFAULT_EFFECT_PRESET)
+        return {**options, 'effect_preset': preset}
 
     def recording_project_view(self, project):
         montage = project.get('auto_montage')
@@ -433,7 +442,11 @@ def handler_for(app):
                     raise ValueError('请先停止录制或恢复录像。')
                 self.json(app.start(kind, data), 202)
             elif route == '/api/recording/generate':
-                spec, source = app.recording.store.build_generation_spec(data.get('session_id'), data.get('options'), mode=data.get('mode', 'collection'))
+                mode = data.get('mode', 'collection')
+                options = data.get('options')
+                if mode == 'montage':
+                    options = app.with_default_preset({} if options is None else options)
+                spec, source = app.recording.store.build_generation_spec(data.get('session_id'), options, mode=mode)
                 self.json(app.start('generate', spec, recording_source=source), 202)
             elif route == '/api/update/check':
                 self.json(app.updater.check(), 202)
@@ -477,6 +490,7 @@ def handler_for(app):
             elif route == '/api/demo':
                 self.json(app.start('demo'), 202)
             elif route == '/api/generate':
+                data = app.with_default_preset(data)
                 validate(data)
                 self.json(app.start('generate', data), 202)
             elif route == '/api/test-profile':

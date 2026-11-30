@@ -73,8 +73,11 @@ class DesktopTests(unittest.TestCase):
             path = Path(directory) / 'preferences.json'
             first = Preferences(path)
             first.save({'target': 60, 'encoder': 'nvenc', 'strength': .2})
-            self.assertEqual(Preferences(path).get()['target'], 60)
-            for invalid in ({'video': 'personal.mp4'}, {'target': float('nan')}, {'encoder': 'shell'}, {'strength': True}):
+            first.save({'default-effect-preset': 'fast_finish'})
+            self.assertEqual(Preferences(path).get(), {'target': 60, 'encoder': 'nvenc', 'strength': .2,
+                                                      'default-effect-preset': 'fast_finish'})
+            for invalid in ({'video': 'personal.mp4'}, {'target': float('nan')}, {'encoder': 'shell'},
+                            {'strength': True}, {'default-effect-preset': 'unregistered'}):
                 with self.assertRaises(ValueError):
                     first.save(invalid)
             self.assertEqual(Preferences(path).get(), first.get())

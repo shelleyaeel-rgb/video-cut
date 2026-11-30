@@ -456,6 +456,26 @@ test('changing the imported path clears the recording montage binding before gen
   assert.ok(!p.requests.some(item=>item.route==='/api/recording/generate'));
 });
 
+test('the continuous slow-motion preset reaches both recorded and imported montage exports',async()=>{
+  for (const recording of [true,false]) {
+    const p=page({onRequest:async route=>{
+      if(['/api/generate','/api/recording/generate'].includes(route))return {id:'story-job'};
+      if(route==='/api/job?id=story-job')return new Promise(()=>{});
+    }});
+    await settle();
+    if(recording){await p.open();await p.click('prepare-montage');}
+    else{p.node('video').value='C:/original.mp4';}
+    const preset=p.node('effect-preset');
+    preset.value='fight_story';await preset.handlers.change();
+    assert.equal(p.node('strength').disabled,true);
+    await p.click('generate');
+    const body=p.requests.find(item=>item.route===(recording?'/api/recording/generate':'/api/generate')).body;
+    assert.equal((recording?body.options:body).effect_preset,'fight_story');
+    preset.value='light';await preset.handlers.change();
+    assert.equal(p.node('strength').disabled,recording);
+  }
+});
+
 test('starting captures the current montage preset and sends false when automatic export is switched off',async()=>{
   const settings=[];
   for(const enabled of [true,false]){

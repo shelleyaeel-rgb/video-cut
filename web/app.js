@@ -213,7 +213,7 @@ function testFrameControls(busy=!!activeJob) {
 }
 function setBusy(value) { const locked=value || recordingBusy; ['generate','demo','frame','pick-video','pick-music','video','music','profile','threshold','voice-mode','audio-track','game-audio-track','test-profile','test-near-frame','test-start','test-duration','scan-scope'].forEach(id => $(id).disabled = locked || calibrationBusy); musicSettings(locked); $('cancel').hidden = !value || activeJobKind==='profile_test'; $('test-cancel').hidden = !value || activeJobKind!=='profile_test'; calibrationControls(); templateControls.forEach(node=>node.disabled=locked || calibrationBusy || $('profile').value==='demo'); testFrameControls(locked); renderUpdate(); }
 function invalidateTest() {
-  if(recordingMontage && $('video').value.trim()!==recordingMontage.source.path){recordingMontage=null;if($('recording-montage-note'))$('recording-montage-note').hidden=true;$('profile-test-panel').hidden=false;$('strength').disabled=false;}
+  if(recordingMontage && $('video').value.trim()!==recordingMontage.source.path){recordingMontage=null;if($('recording-montage-note'))$('recording-montage-note').hidden=true;$('profile-test-panel').hidden=false;$('strength').disabled=$('effect-preset')?.value==='fight_story';}
   testResult = null; testFrameVersion++; testFrameBusy = false;
   excludedEvents.clear();reviewStatus();
   $('test-result').hidden = true; $('test-frame').hidden = true;
@@ -338,6 +338,7 @@ $('generate').addEventListener('click',safe(async () => {
       : {signature:testResult.review_signature,excluded:excluded.map(event=>[event.time,event.end])};
   }
   spec.color_filter=$('color-filter').value || 'original';
+  if ($('effect-preset')?.value==='fight_story') spec.effect_preset='fight_story';
   const job=recordingMontage
     ? await api('/api/recording/generate',{session_id:recordingMontage.id,mode:'montage',options:{...spec,effect_preset:$('effect-preset')?.value || undefined}})
     : await api('/api/generate',spec);

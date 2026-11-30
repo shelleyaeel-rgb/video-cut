@@ -31,15 +31,15 @@ def visual_preset(spec):
     if color_filter not in ('original', 'contrast'):
         raise ValueError('请选择原色或对比增强滤镜。')
     preset = spec.get('effect_preset')
-    if preset is not None and preset not in ('none', 'light', 'impact'):
-        raise ValueError('请选择原片、轻量或击杀冲击特效。')
+    if preset is not None and preset not in ('none', 'light', 'impact', 'fight_story'):
+        raise ValueError('请选择可用的特效风格。')
     return preset, color_filter
 
 
 def validate(spec):
     preset, color_filter = visual_preset(spec)
     if preset is not None:
-        spec = {**spec, 'strength': {'none': 0., 'light': .3, 'impact': .7}[preset]}
+        spec = {**spec, 'strength': {'none': 0., 'light': .3, 'impact': .7, 'fight_story': .7}[preset]}
     music_path = spec.get('music')
     music = local_file(music_path, audio=True) if music_path is not None and str(music_path).strip() else None
     cfg = {
@@ -51,6 +51,7 @@ def validate(spec):
         'game_volume': finite_number(spec, 'game_volume', .65, 0, 2),
         'music_volume': finite_number(spec, 'music_volume', .65, 0, 2) if music else 0,
         'strength': finite_number(spec, 'strength', .5, 0, 1),
+        'effect_preset': preset,
         'color_filter': color_filter,
         'threshold': finite_number(spec, 'threshold', .82, .5, .99),
         'audio_track': int(finite_number(spec, 'audio_track', 0, 0, 63)),
@@ -69,12 +70,7 @@ def encoding_args(encoder):
     return ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-threads', '2']
 
 
-def render_clip(cfg, meta, clip, dest, encoder, ctx):
-    width, height = meta['width'], meta['height']
-    ratio = min(1920/width, 1080/height, 1.)
-    ow, oh = max(2, int(width*ratio)//2*2), max(2, int(height*ratio)//2*2)
-    duration = clip['duration']
-    args = ffmpeg_args() + ['-ss', str(clip['start']), '-i', cfg['video']]
+def _standard_filters(cfg, clip, ow, oh):
     filters = [f'scale={ow}:{oh}', 'setsar=1', 'fps=30', 'setpts=PTS-STARTPTS']
     if cfg.get('color_filter') == 'contrast':
         filters.append('eq=contrast=1.12:saturation=1.06')
@@ -93,7 +89,20 @@ def render_clip(cfg, meta, clip, dest, encoder, ctx):
         # encoder rounding to drift away from the shared PCM timeline.
         filters.append(f'tpad=stop_mode=clone:stop_duration={clip["tail_padding"]+1/30:.6f}')
     filters.append('format=yuv420p')
-    args += ['-map', '0:v:0', '-an', '-vf', ','.join(filters), '-t', str(duration)]
+    return filters
+
+
+def render_clip(cfg, meta, clip, dest, encoder, ctx):
+    width, height = meta['width'], meta['height']
+    ratio = min(1920/width, 1080/height, 1.)
+    ow, oh = max(2, int(width*ratio)//2*2), max(2, int(height*ratio)//2*2)
+    if cfg.get('effect_preset') == 'fight_story':
+        from .story_picture import story_filters
+        filters = story_filters(clip, ow, oh, color_filter=cfg['color_filter'], final=clip.get('story_final', False))
+    else:
+        filters = _standard_filters(cfg, clip, ow, oh)
+    args = ffmpeg_args() + ['-ss', str(clip['start']), '-i', cfg['video'],
+                            '-map', '0:v:0', '-an', '-vf', ','.join(filters), '-t', str(clip['duration'])]
     args += encoding_args(encoder) + ['-video_track_timescale', '15360', '-movflags', '+faststart', dest]
     run(args, ctx, 900)
 
@@ -149,14 +158,16 @@ def generate(spec, ctx=None, ident=None, *, detection_cache=None, recording_sour
     if music_meta is not None and not music_meta['audio_tracks']:
         raise ValueError('BGM 文件没有音频轨道。')
     validate_tracks(cfg, meta)
-    budget = cfg['target']
+    story = cfg['effect_preset'] == 'fight_story'
+    target = min(37., cfg['target']) if story else cfg['target']
+    budget = target
     warnings = []
     if music_meta is not None:
         available = music_meta['duration']-cfg['music_start']
         if available < 1:
             raise ValueError('音乐起点已到末尾，请向前调整。')
         budget = min(budget, available)
-        if available < cfg['target']:
+        if available < target:
             warnings.append('所选音乐余量较短，成片上限已按音乐长度缩短。')
     if cfg['profile'].get('kind') == 'demo':
         warnings.append('这是合成素材演示，检测结果不代表真实游戏准确率。')
@@ -198,15 +209,20 @@ def generate(spec, ctx=None, ident=None, *, detection_cache=None, recording_sour
     padding = ({'pre': recording_source.pre, 'post': recording_source.post}
                if recording_source is not None else
                {'pre': 3.2, 'post': .8} if cfg['profile'].get('kind') == 'demo' else {})
-    clips = (plan_collection(events, meta['duration'], **padding) if collection else
-             plan_clips(events, meta['duration'], budget, beats, keep_fights=recording_source is not None, **padding))
+    if collection:
+        clips = plan_collection(events, meta['duration'], **padding)
+    elif story:
+        from .fight_story import plan_fight_story
+        clips = plan_fight_story(events, meta['duration'], budget, beats=beats, **padding)
+    else:
+        clips = plan_clips(events, meta['duration'], budget, beats, keep_fights=recording_source is not None, **padding)
     ctx.record('clips_planned', candidate_count=len(events), clip_count=len(clips), music_peak_count=len(beats), duration=sum(c['duration'] for c in clips))
     if not clips:
         raise ValueError('当前时长或音乐余量不足以容纳候选片段，请增加时长或提前音乐起点。' if cfg['music'] else '当前时长不足以容纳候选片段，请增加目标时长。')
     duration = sum(c['duration'] for c in clips)
     if collection:
         cfg['target'] = duration
-    if not collection and duration < cfg['target']*.75:
+    if not collection and not story and duration < cfg['target']*.75:
         warnings.append('有效候选素材不足以填满目标时长，已输出较短集锦。')
     if not meta['audio_tracks']:
         if cfg['music']:
@@ -235,7 +251,11 @@ def generate(spec, ctx=None, ident=None, *, detection_cache=None, recording_sour
     concat = scratch / 'concat.txt'
     concat.write_text(''.join(f"file '{p.name}'\n" for p in segments), encoding='utf-8')
     impacts = scratch / 'impacts.wav'
-    write_impacts(impacts, clips, duration, cfg['strength'])
+    if story:
+        from .edit import write_story_accents
+        write_story_accents(impacts, clips, duration)
+    else:
+        write_impacts(impacts, clips, duration, cfg['strength'])
     ctx.update('混音并封装成片', 93)
     partial, final = output / 'montage.partial.mp4', output / 'montage.mp4'
     mix_and_mux(concat,game_audio,music_audio,impacts,duration,cfg,partial,ctx)

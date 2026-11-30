@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import subprocess
 import sys
 import time
@@ -49,9 +50,20 @@ def validate_tracks(cfg, meta):
     return track
 
 
-def pcm_segment(path, start, duration, track, ctx):
+def pcm_segment(path, start, duration, track, ctx, *, source_duration=None, playback_rate=1.):
     count = round(duration*SAMPLE_RATE)*4
-    raw = run(ffmpeg_args()+['-ss',str(start),'-i',path,'-map',f'0:a:{track}','-vn','-af',f'apad,atrim=duration={duration},asetpts=PTS-STARTPTS','-t',str(duration),'-ar',str(SAMPLE_RATE),'-ac','2','-f','s16le','-'],ctx,120)
+    filters = []
+    if source_duration is not None:
+        if not math.isfinite(playback_rate) or playback_rate <= 0 or not math.isfinite(source_duration) or source_duration <= 0:
+            raise ValueError('原片时长和播放速度必须是正数。')
+        filters.extend([f'atrim=duration={source_duration:.9f}', 'asetpts=PTS-STARTPTS'])
+        # Slow only the gameplay track with the picture. Sample-rate conversion
+        # keeps sharp impacts on their source frames; music has its own clock.
+        if abs(playback_rate - 1.) > 1e-8:
+            source_rate = max(1, round(SAMPLE_RATE * playback_rate))
+            filters.extend([f'aresample={SAMPLE_RATE}', f'asetrate={source_rate}', f'aresample={SAMPLE_RATE}'])
+    filters.extend(['apad', f'atrim=duration={duration}', 'asetpts=PTS-STARTPTS'])
+    raw = run(ffmpeg_args()+['-ss',str(start),'-i',path,'-map',f'0:a:{track}','-vn','-af',','.join(filters),'-t',str(duration),'-ar',str(SAMPLE_RATE),'-ac','2','-f','s16le','-'],ctx,120)
     return raw[:count].ljust(count,b'\0')
 
 
@@ -127,7 +139,13 @@ def prepare_audio(cfg, meta, clips, duration, scratch, ctx):
     def game_chunks():
         for i,clip in enumerate(clips):
             ctx.update('提取入选片段声音',51+3*i/len(clips),f'{i+1} / {len(clips)}')
-            yield pcm_segment(cfg['video'],clip['start'],clip['duration'],track,ctx) if meta['audio_tracks'] else b'\0'*(round(clip['duration']*SAMPLE_RATE)*4)
+            if not meta['audio_tracks']:
+                yield b'\0'*(round(clip['duration']*SAMPLE_RATE)*4)
+            elif 'playback_rate' in clip:
+                yield pcm_segment(cfg['video'], clip['start'], clip['duration'], track, ctx,
+                                  source_duration=clip['source_duration'], playback_rate=clip['playback_rate'])
+            else:
+                yield pcm_segment(cfg['video'],clip['start'],clip['duration'],track,ctx)
     write_pcm(game,game_chunks())
     if music is not None:
         write_pcm(music,[pcm_segment(cfg['music'],cfg['music_start'],duration,0,ctx)])
@@ -161,5 +179,6 @@ def mix_and_mux(concat, game, music, impacts, duration, cfg, destination, ctx):
         sources += '[music]'
         impact_index=3
     inputs += ['-i',impacts]
-    filters.append(f'{sources}[{impact_index}:a]amix=inputs={impact_index}:duration=first:normalize=0,alimiter=limit=0.95:level=0:latency=1[a]')
+    finish = f',afade=t=out:st={max(0., duration-.32):.6f}:d=0.32' if cfg.get('effect_preset') == 'fight_story' else ''
+    filters.append(f'{sources}[{impact_index}:a]amix=inputs={impact_index}:duration=first:normalize=0,alimiter=limit=0.95:level=0:latency=1{finish}[a]')
     run(ffmpeg_args()+inputs+['-filter_complex',';'.join(filters),'-map','0:v:0','-map','[a]','-c:v','copy','-c:a','aac','-b:a','192k','-ar','48000','-ac','2','-t',str(duration),'-movflags','+faststart',destination],ctx,900)

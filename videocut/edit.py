@@ -337,3 +337,34 @@ def write_impacts(path: Path, clips, duration, strength):
     with wave.open(str(path), 'wb') as output:
         output.setparams((1, 2, rate, 0, 'NONE', 'not compressed'))
         output.writeframes((np.clip(data, -1, 1)*32767).astype('<i2').tobytes())
+
+
+def write_story_accents(path: Path, clips, duration):
+    """A short intake into the action, with low hits at the opening and finish."""
+    from .fight_story import source_to_output
+    rate = 48000
+    track = np.zeros(round(duration * rate), np.float32)
+
+    def add(pts, sound):
+        offset = round(pts * rate)
+        start, end = max(0, offset), min(len(track), offset + len(sound))
+        if start < end:
+            track[start:end] += sound[start-offset:end-offset]
+
+    action = next((clip for clip in clips if clip['phase'] == 'action'), None)
+    if action:
+        t = np.arange(round(.32 * rate)) / rate
+        noise = np.random.default_rng(11).normal(0, .14, len(t))
+        air = np.convolve(noise, np.ones(8)/8, mode='same')
+        add(action['output_start']-.32, air * np.sin(np.pi * t/.32)**2 * (t/.32))
+        hits = sorted(source_to_output(action, e['time']) for e in action['events'])
+        if hits:
+            t = np.arange(round(.24 * rate)) / rate
+            attack = np.minimum(1., t/.006)
+            thump = attack * np.exp(-t*20) * np.sin(2*np.pi*(96*t-105*t*t))
+            add(hits[0], .20 * thump)
+            if hits[-1] - hits[0] >= 1:
+                add(hits[-1], .26 * thump)
+    with wave.open(str(path), 'wb') as output:
+        output.setparams((1, 2, rate, 0, 'NONE', 'not compressed'))
+        output.writeframes((np.clip(track, -1, 1)*32767).astype('<i2').tobytes())

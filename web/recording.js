@@ -394,10 +394,15 @@
     $('recording-montage-note').hidden=false;$('recording-montage-note').textContent=`使用录制工程的 ${checked.size} 处已选标记，可直接选择音乐和特效，不必重新扫描。`;
     $('profile-test-panel').hidden=true;$('generation-hint').textContent='从已选高光按目标时长精选，并直接读取原片生成混剪。';
     workspace(false);
-    $('strength').value=({none:0,light:.3,impact:.7})[$('effect-preset').value];strengthLabel();
-    $('strength').disabled=true;
+    applyEffectPreset();
   }));
-  $('effect-preset').addEventListener('change',()=>{$('strength').value=({none:0,light:.3,impact:.7})[$('effect-preset').value];strengthLabel();});
+  function applyEffectPreset() {
+    const preset=$('effect-preset').value;
+    $('strength').value=({none:0,light:.3,impact:.7,fight_story:.7})[preset];
+    $('strength').disabled=!!recordingMontage || preset==='fight_story';
+    strengthLabel();
+  }
+  $('effect-preset').addEventListener('change',applyEffectPreset);
 
   async function tick() {
     if(appClosing)return;

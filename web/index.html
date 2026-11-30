@@ -25,7 +25,7 @@
         <div class="montage-options">
           <div><label for="capture-target">目标时长 / 秒</label><input id="capture-target" type="number" min="5" max="120" value="90" required></div>
           <div><label for="capture-color-filter">滤镜</label><select id="capture-color-filter"><option value="original">原色</option><option value="contrast">对比增强</option></select></div>
-          <div><label for="capture-effect-preset">特效风格</label><select id="capture-effect-preset"><option value="light">轻量卡点</option><option value="impact">击杀冲击</option><option value="none">干净剪辑</option></select></div>
+          <div><label for="capture-effect-preset">特效风格</label><select id="capture-effect-preset"><option value="light">轻量卡点</option><option value="impact">击杀冲击</option><option value="fight_story">交火慢镜 · 单场最长 37 秒</option><option value="none">干净剪辑</option></select></div>
         </div>
       </details>
       <div class="recording-actions"><button id="start-recording" class="primary" type="button" disabled>● 开始录制</button><button id="stop-recording" class="danger-button" type="button" disabled>结束录制</button><button id="mark-recording" class="secondary" type="button" disabled>添加标记</button><span id="recording-hotkey" class="hint">录制时可用 Ctrl + Alt + F8 标记</span></div>
@@ -72,7 +72,7 @@
     <h2>成片设置</h2>
     <label for="target">目标时长 / 秒</label><input type="number" id="target" min="5" max="120" value="90">
     <p class="hint">按目标时长精选；镜头不足时生成更短的集锦。</p>
-    <label for="effect-preset">特效风格</label><select id="effect-preset"><option value="light">轻量卡点</option><option value="impact">击杀冲击</option><option value="none">干净剪辑</option></select>
+    <label for="effect-preset">特效风格</label><select id="effect-preset"><option value="light">轻量卡点</option><option value="impact">击杀冲击</option><option value="fight_story">交火慢镜 · 单场最长 37 秒</option><option value="none">干净剪辑</option></select>
     <label for="color-filter">滤镜</label><select id="color-filter"><option value="original">原色</option><option value="contrast">对比增强</option></select>
     <label for="strength">特效强度 <output id="strength-value">适中</output></label><input id="strength" type="range" min="0" max="1" step="0.1" value="0.5"><div class="range-labels"><span>原片</span><span>放大 · 闪光 · 效果音</span></div>
     <details class="advanced settings-details"><summary>声音与导出设置</summary>

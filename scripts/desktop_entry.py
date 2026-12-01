@@ -1,4 +1,4 @@
-"""PyInstaller entry point; worker commands use this same executable."""
+"""PyInstaller entry point for the desktop editor."""
 import multiprocessing
 
 

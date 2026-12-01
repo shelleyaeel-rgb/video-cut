@@ -1,15 +1,9 @@
 FenghuoClip third-party components
 ================================
 This directory records upstream notices for the bundled runtime. It does not
-grant a new license to third-party code or model weights.
+grant a new license to third-party code.
 
 CPython: Python Software Foundation License. See Python-LICENSE.txt.
-NumPy: BSD-style license and included numerical-library notices; see numpy/.
-OpenCV: Apache 2.0 plus binary-wheel notices; see opencv-python/.
-RapidOCR: Apache 2.0; includes local PP-OCR Chinese ONNX models derived from
-PaddleOCR. See rapidocr-onnxruntime/ and https://github.com/RapidAI/RapidOCR.
-ONNX Runtime: MIT; see onnxruntime/. OCR supporting packages and their notices
-are recorded individually in runtime-packages.json.
 pywebview: BSD-style license; see pywebview/. Its Windows bridge also ships
 Microsoft WebView2 SDK 1.0.2957.106 assemblies. See upstream-licenses/WebView2-LICENSE.txt.
 pythonnet: MIT; clr-loader: MIT; cffi: MIT; pycparser: BSD; proxy-tools: BSD;
@@ -17,7 +11,7 @@ bottle: MIT; typing-extensions: Python Software Foundation terms.
 The complete installed package identities and shipped notice paths are recorded
 in runtime-packages.json. Consult each package's license/metadata for exact terms.
 Notices omitted by upstream wheels are preserved in upstream-licenses/ with
-their original source URLs. Tcl/Tk notices are in ../_tk_data/license.terms.
+their original source URLs.
 WebView2 Evergreen Runtime and .NET Framework are supplied by Windows/Microsoft,
 not installed or redistributed by this archive.
 
@@ -36,36 +30,9 @@ FFmpeg runs as an independent subprocess. Anyone redistributing this bundle must
 meet the applicable GPL corresponding-source and notice obligations, including
 those of linked libraries; the source links here do not replace those obligations.
 
-Voice model
------------
-Name: Kim_Vocal_2.onnx
-Upstream: https://github.com/TRvlvr/model_repo
-Asset: https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/Kim_Vocal_2.onnx
-SHA-256: ce74ef3b6a6024ce44211a07be9cf8bc6d87728cc852a68ab34eb8e58cde9c8b
-The model's own upstream usage and redistribution terms apply independently of
-the Python runtime. The upstream release asset does not include a license file.
-Public redistribution of these weights requires verification of those terms.
-Builds and local testing do not establish redistribution permission.
-
 PyInstaller bootloader
 ---------------------
 PyInstaller: GPL 2.0 with a bootloader exception permitting built applications
 to be distributed under the application's own license. See
 https://pyinstaller.org/en/stable/license.html
 No source-code license for FenghuoClip is assigned by this notice.
-
-Recording runtime
------------------
-OBS Studio/libobs 32.2.2 (GPL-2.0-or-later), the matching capture/encoder/output
-plugins, and their unmodified runtime resources are under ../.tools/obs/.
-Pinned upstream release and corresponding source tag:
-https://github.com/obsproject/obs-studio/releases/tag/32.2.2
-https://github.com/obsproject/obs-studio/tree/32.2.2
-The capture host is provided as Python source in ../native/capture_host.py.
-Its private CPython 3.12.10 runtime includes ../.tools/obs/bin/64bit/LICENSE.txt.
-App-local Microsoft Visual C++ runtime DLLs retain the vendor license
-RTF alongside them; no redistributable installer is executed on the user's PC.
-Capture runtime versions, official download URLs and hashes are recorded in
-../.tools/obs/capture-runtime.json and scripts/download_capture.py in the source.
-These component licenses and corresponding-source obligations apply separately;
-running a component in a child process does not replace those obligations.

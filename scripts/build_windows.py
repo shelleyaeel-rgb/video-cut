@@ -23,11 +23,8 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = 'FenghuoClip'
 RUNTIME_PACKAGES = (
-    'numpy', 'opencv-python', 'pywebview', 'pythonnet', 'clr-loader',
-    'cffi', 'pycparser', 'proxy-tools', 'bottle', 'typing-extensions',
-    'rapidocr-onnxruntime', 'onnxruntime', 'pyclipper', 'Shapely', 'PyYAML',
-    'Pillow', 'six', 'tqdm', 'colorama', 'coloredlogs', 'flatbuffers', 'protobuf',
-    'sympy', 'humanfriendly', 'mpmath', 'pyreadline3',
+    'pywebview', 'pythonnet', 'clr-loader', 'cffi', 'pycparser', 'proxy-tools',
+    'bottle', 'typing-extensions',
 )
 
 
@@ -69,7 +66,6 @@ def ensure_resources():
     sys.path.insert(0, str(ROOT))
     # Reuse the checksum-verifying downloader; no machine-wide tools are installed.
     from scripts.download_tools import download
-    from videocut.audio_model import MODEL_BYTES, MODEL_NAME, MODEL_SHA256, MODEL_URL
     config = ffmpeg_configuration()
     ffmpeg_root = ROOT / '.tools' / 'ffmpeg' / config['directory']
     downloads = ROOT / 'work' / 'downloads'
@@ -86,12 +82,7 @@ def ensure_resources():
     for name, digest in config['files'].items():
         if sha256(ffmpeg_root / name) != digest:
             raise ValueError(f'FFmpeg checksum mismatch: {name}')
-    model = ROOT / '.tools' / 'audio' / MODEL_NAME
-    model.parent.mkdir(parents=True, exist_ok=True)
-    download(MODEL_URL, model, MODEL_SHA256)
-    if model.stat().st_size != MODEL_BYTES:
-        raise ValueError('Unexpected voice model size')
-    return ffmpeg_root, model
+    return ffmpeg_root
 
 
 def collect_license_files(destination):
@@ -198,6 +189,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prepare-only', action='store_true', help='Download and verify pinned external resources without building.')
     parser.add_argument('--check-tag', help='Fail unless the supplied release tag equals v{application version}.')
+    parser.add_argument('--output-dir', type=Path, default=ROOT / 'dist',
+                        help='Directory for the portable app, ZIP, manifest and self-test report.')
     args = parser.parse_args(argv)
     version = read_version()
     if args.check_tag and args.check_tag != 'v' + version:
@@ -207,19 +200,24 @@ def main(argv=None):
     if sys.version_info[:2] != (3, 12):
         parser.error('Use CPython 3.12 for this release configuration.')
     ensure_resources()
-    from scripts.download_capture import main as prepare_capture
-    prepare_capture()
     if args.prepare_only:
-        print('FFmpeg, voice model and capture runtime checksums verified.', flush=True)
+        print('FFmpeg and ffprobe checksums verified.', flush=True)
         return 0
-    licenses = ROOT / 'build' / 'licenses'
-    collect_license_files(licenses)
-    write_windows_version_info(version, ROOT / 'build' / 'windows-version.txt')
-    subprocess.run([sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean', str(ROOT / 'FenghuoClip.spec')], cwd=ROOT, check=True)
-    bundle = ROOT / 'dist' / APP_NAME
-    report = ROOT / 'dist' / 'self-test.json'
+    output = args.output_dir.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    # Keep license inventories and PyInstaller analysis isolated from older builds.
+    with tempfile.TemporaryDirectory(prefix='fenghuo-package-') as temporary:
+        staging = Path(temporary)
+        collect_license_files(staging / 'licenses')
+        write_windows_version_info(version, staging / 'windows-version.txt')
+        environment = dict(os.environ, VIDEOCUT_BUILD_RESOURCES=str(staging))
+        subprocess.run([sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean',
+                        '--workpath', str(staging / 'work'), '--distpath', str(output),
+                        str(ROOT / 'FenghuoClip.spec')], cwd=ROOT, check=True, env=environment)
+    bundle = output / APP_NAME
+    report = output / 'self-test.json'
     frozen_smoke_test(bundle, report)
-    archive, manifest = write_release_archive(bundle, ROOT / 'dist', version)
+    archive, manifest = write_release_archive(bundle, output, version)
     print(json.dumps({'bundle': str(bundle), 'archive': str(archive), 'manifest': str(manifest), 'report': str(report)}, indent=2), flush=True)
     return 0
 

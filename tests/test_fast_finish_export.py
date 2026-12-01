@@ -9,7 +9,6 @@ import numpy as np
 from videocut.fight_story import plan_fast_finish, source_to_output
 from videocut.media import ffmpeg_args, probe, run
 from videocut.pipeline import generate
-from videocut.project_store import ProjectStore
 
 
 @unittest.skipUnless(os.environ.get('VIDEOCUT_INTEGRATION') == '1', 'Enable real FFmpeg tests')
@@ -32,17 +31,10 @@ class FastFinishExportTests(unittest.TestCase):
                 '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'pcm_s16le', video])
             run(ffmpeg_args() + ['-f', 'lavfi', '-i', 'sine=frequency=350:sample_rate=48000:duration=0.75',
                                  '-c:a', 'pcm_s16le', music])
-            store = ProjectStore(root/'project.sqlite')
-            ident = store.create_session(source_path=video)['id']
-            for event in events:
-                store.upsert_marker(ident, {**event, 'source': 'manual'})
-            store.finalize_asset(ident, metadata=probe(video))
-            with patch('videocut.pipeline.ROOT', root), patch('videocut.pipeline.music_peaks',
-                    side_effect=AssertionError('Fast-finish timing is independent of music')):
+            with patch('videocut.pipeline.ROOT', root), patch('videocut.pipeline.detect_events', return_value=events), \
+                    patch('videocut.pipeline.music_peaks', side_effect=AssertionError('Fast finish ignores music timing')):
                 def export(bgm):
-                    spec, source = store.build_generation_spec(ident, {'target': 8., 'music': bgm,
-                        'effect_preset': 'fast_finish'}, mode='montage')
-                    return generate(spec, recording_source=source)
+                    return generate({'video': str(video), 'target': 8., 'music': bgm, 'effect_preset': 'fast_finish'})
 
                 plain, scored = export(''), export(str(music))
             self.assertEqual(plain['clips'], scored['clips'])

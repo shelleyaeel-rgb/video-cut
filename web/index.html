@@ -1,166 +1,125 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="session-token" content="__SESSION_TOKEN__">
-  <title>烽火剪辑 · 自动高光剪辑</title>
-  <link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script><script src="/recording.js" defer></script>
+  <title>烽火剪辑 · 混剪工作台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
 </head>
 <body>
-<header class="topbar"><a class="brand" href="/"><span class="brand-mark">▰</span> 烽火剪辑 <small>LOCAL STUDIO</small></a><span class="local"><i></i> 仅在本机处理 <span class="version" id="app-version">正在读取版本</span></span></header>
+<header class="topbar">
+  <h1><span class="brand-mark" aria-hidden="true"><i></i><i></i></span>烽火剪辑</h1>
+  <span class="workspace-name">混剪工作台</span>
+  <div class="top-actions">
+    <span id="save-state" class="save-state" role="status">读取草稿中</span>
+    <button id="settings" type="button" title="应用设置" aria-label="应用设置" class="settings-button">•••</button>
+    <button id="export" class="primary" disabled><span aria-hidden="true">↑</span> 导出成片</button>
+  </div>
+</header>
+<div id="notice" class="notice" role="alert" hidden><span id="notice-text"></span><button id="dismiss" aria-label="关闭提示">×</button></div>
 <main>
-  <section class="heading"><div class="eyebrow">三角洲 · 录制与高光</div><h1>录下对局，留下高光。</h1><p>开始录制前选好音乐和效果，结束后自动生成高光混剪。</p></section>
-  <div id="error" class="notice error" role="alert" hidden></div>
-  <nav class="workflow-tabs" aria-label="工作区"><button id="show-recording" class="primary" type="button">录制与高光</button><button id="show-import" class="secondary" type="button">导入录像 / 混剪</button></nav>
-  <section id="recording-workspace">
-    <section class="panel recording-panel" aria-labelledby="recording-title">
-      <div class="recording-heading"><div><div class="panel-title"><span class="step">01</span><h2 id="recording-title">录制三角洲</h2><span class="tag" id="recording-state">检查组件</span></div><p class="hint" id="recording-availability">正在检查本机录制组件…</p></div><output id="recording-clock" class="recording-clock">00:00.0</output></div>
-      <div class="recording-options"><div><label for="capture-source">录制来源</label><div class="file-row"><select id="capture-source" aria-describedby="fullscreen-hint"><option value="">请选择录制来源</option></select><button id="refresh-capture-sources" class="secondary" type="button">刷新</button></div></div><div><label for="capture-audio">声音</label><select id="capture-audio"><option value="system">系统声音</option><option value="none">静音录制</option></select></div><div><label for="capture-fps">画质</label><select id="capture-fps"><option value="60">1080p · 60 帧</option><option value="30">1080p · 30 帧</option></select></div></div>
-      <p id="fullscreen-hint" class="hint" role="status" hidden></p>
-      <label class="check-row"><input type="checkbox" id="capture-detect" checked>录制时自动寻找击倒 / 击败提示</label>
-      <p class="hint">自动标记适用于 16:9 或 16:10 画面中的中文默认 HUD。系统声音包含当前播放设备上的其他应用声音。</p>
-      <label class="check-row"><input type="checkbox" id="capture-auto-montage" checked>结束录制后自动生成高光混剪</label>
-      <details id="capture-montage-settings" class="advanced settings-details"><summary>自动成片预设</summary>
-        <label for="capture-music">背景音乐 <span class="optional">可选</span></label><div class="file-row"><input id="capture-music" type="text" placeholder="留空使用录像原声" autocomplete="off"><button id="pick-capture-music" type="button" class="secondary">选择音乐</button></div>
-        <div class="montage-options">
-          <div><label for="capture-target">目标时长 / 秒</label><input id="capture-target" type="number" min="5" max="120" value="90" required></div>
-          <div><label for="capture-effect-preset">剪辑方案</label><select id="capture-effect-preset"><option value="fast_finish">微加速 · 尾杀慢放</option><option value="light">轻量卡点</option><option value="impact">击杀冲击</option><option value="fight_story">交火慢镜 · 单场最长 37 秒</option><option value="none">干净剪辑</option></select><button id="save-capture-default" type="button" class="text-button">设为默认方案</button></div>
-          <div><label for="capture-color-filter">滤镜</label><select id="capture-color-filter"><option value="original">原色</option><option value="contrast">对比增强</option></select></div>
-          <div><label for="capture-motion-blur">运动模糊</label><select id="capture-motion-blur"><option value="off">关闭</option><option value="light">轻</option><option value="medium">中</option><option value="strong">强</option></select></div>
-        </div>
-        <p id="capture-fast-finish-hint" class="hint">交火按 1.15 倍速播放，最后一击后转为慢镜。剪辑跟随交火时间，配乐按原速播放。</p>
-      </details>
-      <div class="recording-actions"><button id="start-recording" class="primary" type="button" disabled>● 开始录制</button><button id="stop-recording" class="danger-button" type="button" disabled>结束录制</button><button id="mark-recording" class="secondary" type="button" disabled>添加标记</button><span id="recording-hotkey" class="hint">录制时可用 Ctrl + Alt + F8 标记</span></div>
-      <div class="recording-metrics"><span>已保存标记 <strong id="recording-marker-count">0</strong></span><span id="recording-detection-state">等待录制</span><span id="recording-health"></span></div>
-      <p id="recording-warning" class="notice" role="status" hidden></p>
-      <div id="auto-montage-processing" class="montage-progress" hidden><div class="progress-title"><strong id="auto-montage-stage" role="status"></strong><span id="auto-montage-percent"></span></div><progress id="auto-montage-progress" aria-labelledby="auto-montage-stage" max="100" value="0"></progress><p id="auto-montage-detail" class="hint"></p></div>
+  <div class="edit-row">
+    <section class="panel library" aria-labelledby="library-title">
+      <header class="panel-head"><h2 id="library-title">素材库</h2><span id="asset-count" class="counter">0</span></header>
+      <div id="import-zone" class="import-zone">
+        <span class="import-symbol" aria-hidden="true">＋</span>
+        <strong>拖入视频或音乐</strong>
+        <div class="import-actions"><button id="add-video" disabled>导入视频</button><button id="add-audio" disabled>导入 BGM</button></div>
+        <input id="video-files" type="file" accept=".mp4,.mkv,.mov,.m4v,.avi,.webm,.ts,.mts,.m2ts" multiple hidden>
+        <input id="audio-files" type="file" accept=".wav,.mp3,.aac,.flac,.ogg,.m4a,.opus,.wma,.aif,.aiff,.mp4,.mkv,.mov,.m4v,.avi,.webm,.ts,.mts,.m2ts" multiple hidden>
+      </div>
+      <div class="library-sub"><span>项目素材</span><span id="import-status" role="status"></span></div>
+      <div id="assets" class="asset-list"></div>
     </section>
-    <div class="recording-library">
-      <section class="panel sessions-panel"><div class="panel-title"><h2>录制记录</h2><button id="refresh-recordings" class="text-button" type="button">刷新</button></div><p class="hint">录像与标记保存在本机，可稍后继续整理。</p><div id="recording-sessions" class="session-list"><p class="hint">还没有录制记录。</p></div></section>
-      <section class="panel recording-project" id="recording-project" hidden>
-        <section id="auto-montage-result" class="montage-result" hidden><h2>自动成片</h2><p id="auto-montage-summary" class="hint" role="status"></p>
-          <video id="auto-montage-video" aria-label="自动成片预览" controls playsinline preload="metadata" hidden></video>
-          <p id="auto-montage-output" class="hint path"></p><a id="download-auto-montage" class="secondary" download="highlights.mp4" hidden>保存成片 ↓</a>
-        </section>
-        <div class="panel-title"><span class="step">02</span><h2>整理高光</h2><span class="tag" id="project-state"></span></div><p id="project-source" class="hint path"></p><p id="project-summary" class="hint"></p>
-        <div class="project-toolbar"><div><label for="project-pre">标记前 / 秒</label><input id="project-pre" type="number" min="0" max="30" step="0.5" value="5"></div><div><label for="project-post">标记后 / 秒</label><input id="project-post" type="number" min="0" max="30" step="0.5" value="2"></div><button class="secondary" id="save-project-selection" type="button">保存选择</button></div>
-        <p class="hint">原声集锦保留全部勾选片段，自动合并重叠范围；混剪会根据目标时长精选。</p>
-        <div class="project-marker-list" id="project-markers"></div>
-        <h3>回看整局与补标</h3>
-        <label for="review-position">原片位置 <output id="review-time">00:00.0</output></label><input id="review-position" type="range" min="0" max="0" step="0.001" value="0">
-        <div class="manual-marker-row"><label for="project-marker-time">原片秒数</label><input id="project-marker-time" type="number" min="0" step="0.001" value="0"><button class="secondary" id="review-from-time" type="button">从此处回看</button><button class="text-button" id="add-project-marker" type="button">在此添加普通标记</button></div>
-        <video id="project-preview" aria-label="录制原片片段" controls playsinline hidden></video><p id="project-preview-label" class="hint" role="status"></p>
-        <div id="review-feedback" hidden>
-          <div class="manual-marker-row"><button class="secondary" id="review-prev" type="button">上一段</button><button class="secondary" id="review-next" type="button">下一段</button><label for="missed-event-type">漏标类型</label><select id="missed-event-type"><option value="">请选择</option><option value="knockdown">击倒</option><option value="kill">普通击杀</option><option value="headshot">爆头击杀</option><option value="other">其他高光（仅补标）</option></select><button class="secondary" id="mark-missed-frame" type="button">保存当前画面为漏标</button></div>
-          <p id="missed-feedback-status" class="hint" role="status"></p>
+    <section class="panel monitor" aria-labelledby="monitor-title">
+      <header class="panel-head"><h2 id="monitor-title">预览</h2><span id="monitor-mode" class="quiet">快速预览</span></header>
+      <div class="monitor-stage" id="monitor-stage">
+        <div class="screen" id="screen">
+          <div id="live-layers"></div><video id="rendered" playsinline preload="metadata" hidden></video>
+          <div class="screen-empty" id="screen-empty"><span class="frame-symbol" aria-hidden="true"><i></i></span><span>导入视频后，在这里预览</span></div>
         </div>
-        <div class="project-actions"><button id="export-collection" class="primary" type="button">导出原声集锦</button><button id="prepare-montage" class="secondary" type="button">选择音乐与特效 →</button><button id="rescan-recording" class="text-button" type="button">补查整段提示区</button><button id="recover-recording" class="secondary" type="button" hidden>恢复中断录像</button></div>
-        <div id="project-job" hidden><div class="progress-title"><strong id="project-job-stage">准备中</strong><button id="cancel-project-job" class="text-button" type="button">取消</button></div><progress id="project-job-progress" max="100" value="0"></progress><p id="project-job-detail" class="hint" role="status"></p></div>
-        <div id="collection-result" hidden><video id="collection-video" controls playsinline></video><p id="collection-summary" class="hint"></p><a id="download-collection" class="primary" download="highlights.mp4">保存原声集锦 ↓</a></div>
-      </section>
+      </div>
+      <div class="transport">
+        <button id="play" class="play" title="播放或暂停（空格）" aria-label="播放" disabled>▶</button>
+        <span class="timecode"><b id="current">00:00.00</b> / <span id="total">00:00.00</span></span>
+        <button id="preview" class="compact" title="查看动态模糊、转场和最终混音效果" disabled>渲染效果预览</button>
+      </div>
+      <input id="scrub" type="range" aria-label="预览播放位置" min="0" max="0" step="0.001" value="0" disabled>
+    </section>
+    <section class="panel inspector" aria-labelledby="inspector-title">
+      <header class="panel-head"><h2 id="inspector-title">属性</h2><span id="selection-type" class="quiet"></span></header>
+      <div class="inspector-scroll">
+        <div id="unselected" class="unselected">选中轨道上的片段，即可调整裁切、速度和音量。</div>
+        <div id="clip-fields" hidden>
+          <h3 id="selected-name"></h3>
+          <div class="pair">
+            <label>入点（秒）<input id="trim-start" type="number" min="0" step="any"></label>
+            <label>出点（秒）<input id="trim-end" type="number" min="0" step="any"></label>
+          </div>
+          <div id="video-fields">
+            <label class="setting">播放速度<select id="speed"><option value=".25">0.25×</option><option value=".5">0.5×</option><option value=".75">0.75×</option><option value="1">1×</option><option value="1.1">1.1×</option><option value="1.15">1.15×</option><option value="1.2">1.2×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
+            <label class="setting">动态模糊<input id="blur" type="checkbox" class="switch"></label>
+            <label class="setting">模糊强度<select id="blur-strength"><option value="light">轻度</option><option value="normal">标准</option></select></label>
+          </div>
+          <label id="offset-field" class="setting" hidden>轨道起点（秒）<input id="offset" type="number" min="0" step="any"></label>
+          <label class="setting"><span id="gain-label">原声音量</span><span class="gain"><input id="volume" aria-label="音量百分比" type="number" min="0" max="200" step="1"> %</span></label>
+          <p id="music-end-info" class="hint" hidden>BGM 播放到视频轨结尾。</p>
+        </div>
+        <div class="project-fields">
+          <h3>剪辑方案</h3>
+          <details class="preset-details">
+            <summary id="preset-name">默认方案</summary>
+            <p class="hint">新建草稿时自动使用以下设置。</p>
+            <dl><dt>新草稿转场</dt><dd id="preset-transition"></dd>
+              <dt>视频速度</dt><dd id="preset-speed"></dd><dt>动态模糊</dt><dd id="preset-blur"></dd>
+              <dt>片尾淡黑</dt><dd id="preset-fade"></dd>
+              <dt>原声音量</dt><dd id="preset-video-volume"></dd><dt>BGM 音量</dt><dd id="preset-music-volume"></dd></dl>
+            <button id="apply-preset" disabled aria-describedby="apply-preset-hint">应用默认效果到当前草稿</button>
+            <p id="apply-preset-hint" class="hint">统一所有视频的速度、动态模糊、片间叠化和片尾淡黑。剪点、各段音量与 BGM 位置会保留。</p>
+          </details>
+          <p id="legacy-preset" class="hint" hidden>此草稿沿用旧版设置，新加视频使用 0.75× 和标准动态模糊。</p>
+          <label class="setting">当前转场<select id="transition"><option value="0">直接切换</option><option value="0.2">叠化 · 0.2 秒</option><option value="0.4">叠化 · 0.4 秒</option><option value="0.8">叠化 · 0.8 秒</option><option value="1">叠化 · 1 秒</option></select></label>
+          <label class="setting">片尾淡黑<select id="fade-out"><option value="0">关闭</option><option value="0.4">0.4 秒</option><option value="0.8">0.8 秒</option><option value="1">1 秒</option><option value="1.5">1.5 秒</option><option value="2">2 秒</option></select></label>
+        </div>
+      </div>
+    </section>
+  </div>
+  <section class="panel timeline" aria-labelledby="timeline-title">
+    <header class="timeline-head">
+      <h2 id="timeline-title">时间线</h2>
+      <div class="tools">
+        <button id="undo" title="撤销（Ctrl+Z）" aria-label="撤销" disabled>↶</button><button id="redo" title="重做（Ctrl+Shift+Z）" aria-label="重做" disabled>↷</button>
+        <span class="tool-divider"></span>
+        <button id="split" title="在播放头处分割（S）" disabled><span aria-hidden="true">✂</span> 分割</button>
+        <button id="remove" title="移除选中的片段（Delete）" disabled>移除</button>
+        <span class="tool-divider"></span>
+        <button id="earlier" title="视频片段前移" aria-label="视频片段前移" disabled>←</button><button id="later" title="视频片段后移" aria-label="视频片段后移" disabled>→</button>
+      </div>
+      <div class="zoom"><label for="zoom">缩放</label><input id="zoom" type="range" min="0" max="100" value="36"></div>
+    </header>
+    <div class="tracks-layout">
+      <div class="track-names"><div class="ruler-unit">秒</div><div class="track-name video-name"><b>V1</b> 视频</div><div class="track-name audio-name" id="audio-name"><b>A1</b> BGM</div></div>
+      <div id="track-scroll" class="track-scroll"><div id="track-content" class="track-content">
+        <div id="ruler" class="ruler" aria-label="时间标尺"></div>
+        <div id="video-lane" class="lane video-lane" aria-label="视频轨道"></div>
+        <div id="audio-lane" class="lane audio-lane" aria-label="BGM 轨道"></div>
+        <div id="playhead" class="playhead" aria-hidden="true"></div>
+      </div></div>
     </div>
   </section>
-  <div id="import-workspace" hidden>
-  <p class="notice" id="recording-montage-note" hidden></p>
-  <div id="demo-note" class="notice" hidden>当前为合成素材演示：用于验证剪辑流程，不代表三角洲真实识别效果。</div>
-  <div class="workspace">
-  <section class="settings panel">
-    <div class="panel-title"><span class="step">01</span><h2>选择素材</h2></div>
-    <label for="video">游戏录像</label><div class="file-row"><input id="video" type="text" placeholder="粘贴录像路径，或点击选择" autocomplete="off"><button id="pick-video" class="secondary" type="button">选择</button></div>
-    <div id="video-info" class="hint">支持 MP4、MKV，原片保留不变。</div>
-    <button id="use-recording-markers" type="button" class="secondary" hidden>使用已有录制标记</button>
-    <label for="music">背景音乐 <span class="optional">可选</span></label><div class="file-row"><input id="music" type="text" placeholder="留空保留原声" autocomplete="off" aria-describedby="music-info"><button id="pick-music" class="secondary" type="button">选择</button></div>
-    <div class="music-options"><span id="music-info" class="hint">未添加 BGM，保留录像原声。</span><button id="clear-music" class="text-button" type="button" disabled>清空</button></div>
-    <div class="divider"></div>
-    <h2>成片设置</h2>
-    <label for="target">目标时长 / 秒</label><input type="number" id="target" min="5" max="120" value="90">
-    <p class="hint">按目标时长精选；镜头不足时生成更短的集锦。</p>
-    <label for="effect-preset">剪辑方案</label><select id="effect-preset"><option value="fast_finish">微加速 · 尾杀慢放</option><option value="light">轻量卡点</option><option value="impact">击杀冲击</option><option value="fight_story">交火慢镜 · 单场最长 37 秒</option><option value="none">干净剪辑</option></select><button id="save-edit-default" type="button" class="text-button">设为默认方案</button>
-    <p id="edit-fast-finish-hint" class="hint">交火按 1.15 倍速播放，最后一击后转为慢镜。剪辑跟随交火时间，配乐按原速播放。</p>
-    <label for="color-filter">滤镜</label><select id="color-filter"><option value="original">原色</option><option value="contrast">对比增强</option></select>
-    <label for="motion-blur">运动模糊</label><select id="motion-blur"><option value="off">关闭</option><option value="light">轻</option><option value="medium">中</option><option value="strong">强</option></select>
-    <div id="effect-strength-settings" hidden><label for="strength">特效强度 <output id="strength-value">适中</output></label><input id="strength" type="range" min="0" max="1" step="0.1" value="0.5"><div class="range-labels"><span>原片</span><span>放大 · 闪光 · 效果音</span></div></div>
-    <details class="advanced settings-details"><summary>声音与导出设置</summary>
-      <label for="music-start">音乐起点 / 秒</label><input type="number" id="music-start" min="0" step="0.1" value="0" disabled>
-      <div class="audio-settings">
-        <label for="voice-mode">录像人声</label>
-        <select id="voice-mode"><option value="keep">保留人声 · 默认</option><option value="game_track">使用独立游戏音轨 · OBS 已分轨</option><option value="reduce">AI 减弱人声 · 试验功能</option></select>
-        <p id="voice-hint" class="hint">保留所选音轨中的游戏声和说话声，适合保留搞笑语音。</p>
-        <div id="source-track-group"><label for="audio-track">原片音轨</label><select id="audio-track"><option value="0">第一条音轨</option></select></div>
-        <div id="game-track-group" hidden><label for="game-audio-track">独立游戏音轨</label><select id="game-audio-track"><option value="">读取录像后，手动选择纯游戏声轨</option></select><p class="hint">需要 OBS 事先分轨录音；工具无法自动判断哪条是纯游戏声。若聊天混在所选轨里，仍会保留。</p></div>
-        <label for="music-voice-mode">BGM 人声</label><select id="music-voice-mode" disabled><option value="keep">保留歌曲原声 · 默认</option><option value="instrumental">AI 提取伴奏 · 减弱演唱</option></select>
-        <p class="hint">添加 BGM 后可设置音乐起点、音量和人声处理。录像和 BGM 分开处理。</p>
-        <p id="audio-ai-status" class="hint" role="status">正在检查本机 AI 人声组件…</p>
-        <p id="audio-setup" class="hint" hidden>安装命令：<code>.\.venv\Scripts\python.exe scripts\setup_audio.py</code></p>
-        <div class="two-cols"><div><label for="game-volume">原声音量</label><input id="game-volume" type="number" min="0" max="2" step="0.1" value="0.6"></div><div><label for="music-volume">BGM 音量</label><input id="music-volume" type="number" min="0" max="2" step="0.1" value="0.65" disabled></div></div>
-      </div>
-      <label for="encoder">导出方式</label><select id="encoder"><option value="cpu">CPU · 兼容模式</option><option value="nvenc">NVIDIA · 硬件加速</option></select>
-
-
-    </details>
-    <details class="advanced settings-details" id="detection-settings"><summary>识别设置与手动模板</summary>
-      <label for="profile">识别模式</label><select id="profile"><option value="delta-auto">三角洲 · 自动识别</option></select>
-      <p class="hint">默认自动寻找画面提示。已有模板和手动标定可作为补充模式。</p>
-      <div id="manual-settings" hidden>
-        <label for="threshold">模板检测阈值</label><input id="threshold" type="number" min="0.5" max="0.99" step="0.01" value="0.82"><p class="hint">独立样本阈值优先；过高容易漏检，过低容易误检。</p>
-        <details class="advanced"><summary>管理当前配置的模板</summary><div id="template-list" class="template-list"><p class="hint">请先选择配置。</p></div></details>
-      </div>
-    <section class="calibration-panel" id="manual-calibration" hidden><details id="calibration"><summary><span>标定提示与辅助标记</span><span class="muted">多模板 · 背景蒙版</span></summary>
-      <div class="calibration-body">
-        <p class="hint">先为击倒、普通击杀、爆头分别添加事件图标；同一种图标可添加不同背景的样本。再根据实际录像添加玩家或小兵专属的稳定标记，也可以框选固定文字。</p>
-        <label for="profile-destination">保存到</label><select id="profile-destination"><option value="">新建游戏配置</option></select>
-        <label for="profile-name">新配置名称</label><input id="profile-name" value="我的三角洲提示" maxlength="80">
-        <div class="two-cols"><div><label for="template-role">模板用途</label><select id="template-role"><option value="trigger">事件图标 · 触发候选</option><option value="player">玩家辅助标记</option><option value="npc">小兵辅助标记 · 用于过滤</option></select></div><div><label for="template-type">事件类型 / 辅助标记适用类型</label><select id="template-type"><option value="kill">普通击杀</option><option value="knockdown">击倒</option><option value="headshot">爆头击杀</option><option value="other">其他提示</option><option value="all" id="template-type-all" disabled>所有事件 · 仅辅助标记</option></select></div></div>
-        <p id="helper-hint" class="hint" hidden>只选择属于本人同次事件的专属标记。共同图标、队友播报和一直显示的 HUD 不适合作为辅助依据。辅助标记需与事件同时连续命中至少两帧；没有依据或依据冲突时保留为待确认。</p>
-        <div class="two-cols"><div><label for="template-name">样本名称</label><input id="template-name" maxlength="80" placeholder="例如：普通击杀 · 亮背景"></div><div><label for="template-threshold">样本独立阈值（可选）</label><input id="template-threshold" type="number" min="0.5" max="0.99" step="0.01" placeholder="留空跟随默认阈值"></div></div>
-        <div class="two-cols"><div><label for="frame-time">原片时间 / 秒</label><input id="frame-time" type="number" min="0" step="0.1" value="0"></div><div class="align-bottom"><button class="secondary" id="frame" type="button">读取画面</button></div></div>
-        <div id="canvas-wrap" hidden><canvas id="canvas" width="960" height="540" aria-label="拖动框选提示图案"></canvas></div><p id="selection-info" class="hint">读取画面后，框选稳定图标或固定文字，避开玩家名与变化数字。</p>
-        <div class="two-cols"><div><label for="mask-mode">背景处理</label><select id="mask-mode"><option value="edges">轮廓蒙版 · 比较形状</option><option value="light">亮色前景 · 比较形状</option><option value="dark">暗色前景 · 比较形状</option><option value="full">完整灰度图 · 背景固定时</option></select></div><div><label for="mask-cutoff">前景亮度分界 / 0–255</label><input id="mask-cutoff" type="number" min="0" max="255" value="180" disabled></div></div>
-        <div class="test-actions"><button id="preview-mask" class="secondary" type="button" disabled>预览识别区域</button><button id="reset-mask" class="text-button" type="button" disabled>重置擦除</button></div>
-        <div id="mask-editor" hidden><p class="hint">棋盘格区域不参与匹配。可在下图拖动擦除残留背景；红色区域将在保存时排除。保留图标轮廓及少量周边，避免擦除过多。</p><canvas id="mask-canvas" width="200" height="80" aria-label="拖动擦除模板背景"></canvas><p id="mask-status" class="hint" role="status"></p></div>
-        <button class="secondary" id="save-profile" type="button" disabled>保存模板到配置</button>
-      </div>
-    </details></section>
-
-    </details>
-    <p id="preferences-status" class="hint preferences-status" role="status">常用剪辑参数保存在本机。</p>
-    <p class="footnote">H.264 MP4 · 最高 1080p / 30 fps</p>
-  </section>
-  <section class="right-column">
-    <section class="panel profile-test-panel" id="profile-test-panel" aria-labelledby="test-title">
-      <div class="panel-title"><span class="step">02</span><h2 id="test-title">扫描并预览事件</h2><span id="detection-badge" class="tag">自动识别</span></div>
-      <p id="detection-description" class="hint">全画面寻找击倒、击败提示，自动去重并整理候选事件。</p>
-      <p id="auto-status" class="notice dependency-notice" role="status" hidden></p>
-      <div class="scan-toolbar"><button id="test-profile" class="primary" type="button">扫描整段录像</button><select id="scan-scope" aria-label="扫描范围"><option value="all">整段录像</option><option value="range">指定片段</option></select></div>
-      <div id="scan-range" hidden><div class="two-cols"><div><label for="test-start">片段起点 / 秒</label><input id="test-start" type="number" min="0" step="0.1" value="0"></div><div><label for="test-duration">扫描时长 / 秒</label><input id="test-duration" type="number" min="5" max="60" step="1" value="30"></div></div><button id="test-near-frame" class="text-button" type="button" hidden>使用标定时间附近</button></div>
-      <div id="test-progress-area" hidden><div class="progress-title"><strong id="test-stage">准备中</strong><span id="test-percent">0%</span></div><progress id="test-progress" max="100" value="0"></progress><div class="progress-bottom"><span id="test-detail" class="hint"></span><button id="test-cancel" class="text-button" type="button">取消扫描</button></div></div>
-      <p id="test-status" class="hint" role="status" aria-live="polite">选择录像后开始扫描；长录像可以先选择片段验证。</p>
-      <div id="test-result" hidden>
-        <p id="test-summary" class="hint"></p><p id="test-source" class="hint path"></p>
-        <p class="hint"><span id="score-description">识别分数仅作参考，不代表击杀准确率。点击候选事件可查看原片画面。</span></p>
-        <p class="hint">待确认事件默认保留，可勾选排除；有明确小兵依据的事件自动过滤。排除记录用于下一次生成，更换录像或识别设置后清空。</p><p id="review-status" class="hint" role="status"></p>
-        <ol id="test-events" class="test-events" aria-label="候选识别事件"></ol>
-        <div class="two-cols"><div><label for="test-frame-time">查看原片画面 / 秒</label><input id="test-frame-time" type="number" min="0" step="0.1" value="0"></div><div class="align-bottom"><button id="test-read-frame" class="secondary" type="button">读取此时画面</button></div></div>
-        <div class="test-actions"><button id="test-prev-frame" class="secondary" type="button">前 0.5 秒</button><button id="test-next-frame" class="secondary" type="button">后 0.5 秒</button><span id="test-frame-label" class="hint" role="status"></span></div>
-        <img id="test-frame" class="test-frame" alt="候选事件原片画面" hidden>
-      </div>
-    </section>
-
-    <section class="panel preview-panel"><div class="preview-title"><div class="panel-title"><span class="step">03</span><h2>生成混剪</h2></div><span id="result-badge" class="tag">等待生成</span></div><button class="primary generate" id="generate" type="button">生成混剪 <span>→</span></button><p class="hint generation-hint" id="generation-hint">按目标时长精选镜头。建议先扫描并核对候选事件，也可直接生成。</p><div id="empty-preview" class="empty-preview"><span class="play-symbol">▶</span><h3>成片将在这里预览</h3><p>扫描后生成，即可预览并保存。</p><div class="preview-bars"><b></b><b></b><b></b><b></b><b></b><b></b><b></b><b></b><b></b><b></b><b></b><b></b></div></div><video id="result-video" controls playsinline hidden></video><div id="progress-area" hidden><div class="progress-title"><strong id="stage">准备中</strong><span id="percent">0%</span></div><progress id="progress" max="100" value="0"></progress><div class="progress-bottom"><span id="detail" class="hint"></span><button type="button" class="text-button" id="cancel">取消任务</button></div></div><div id="result" hidden><div class="result-stats"><div><strong id="stat-duration">—</strong><span>成片秒数</span></div><div><strong id="stat-clips">—</strong><span>入选镜头</span></div><div><strong id="stat-events">—</strong><span>候选事件</span></div><div><strong id="stat-filtered">—</strong><span>已过滤事件</span></div></div><p id="result-event-summary" class="hint"></p><ul id="warnings" class="warnings"></ul><div class="result-actions"><a class="primary" id="download" download="montage.mp4">保存成片 ↓</a><button class="secondary" id="open-output" type="button">打开输出文件夹</button></div><div id="output-path" class="hint path"></div><details class="event-details"><summary>查看镜头来源</summary><ol id="clips"></ol></details></div></section>
-
-  </section>
-  </div>
-  </div>
-  <details class="utilities"><summary>工具与应用信息</summary><div class="utilities-body"><button type="button" class="secondary" id="demo">体验合成演示</button>
-  <div class="diagnostics"><button type="button" class="secondary" id="open-logs">打开日志文件夹</button><a class="text-button" id="download-logs" download="videocut-logs.zip">下载日志</a><button type="button" class="secondary" id="quit-app" hidden>退出应用</button><span id="log-status" class="hint" role="status">日志保存在本机，报错时可提供错误编号。</span></div>
-  <details class="update-panel"><summary>版本与更新 <span id="update-version" class="hint"></span></summary><div class="update-body">
-    <p id="update-status" class="hint" role="status" aria-live="polite">点击检查更新后才会联网。</p>
-    <progress id="update-progress" max="100" value="0" hidden aria-label="更新下载进度"></progress>
-    <div class="update-actions"><button type="button" class="secondary" id="check-update">检查更新</button><button type="button" class="secondary" id="download-update" hidden>下载新版</button><button type="button" class="primary" id="install-update" hidden>重启安装</button></div>
-    <p id="update-mode" class="hint"></p><p id="data-directory" class="hint path"></p>
-  </div></details>
-
-  </div></details>
-  <footer><span>烽火剪辑 / PERSONAL EDITING WORKSPACE</span><span>你的素材，留在你的电脑。</span></footer>
+  <div id="job-bar" class="job-bar" role="status" hidden><span id="job-label"></span><progress id="job-progress" max="100"></progress><button id="cancel">取消</button></div>
+  <div id="export-result" class="job-bar result" hidden><strong>成片已导出</strong><span id="output-path"></span><a id="download" download="混剪.mp4">下载 MP4 ↓</a><button id="open-output">打开文件夹</button></div>
 </main>
-</body></html>
+<dialog id="settings-dialog">
+  <header class="panel-head"><h2>应用设置</h2><button id="close-settings" aria-label="关闭设置">×</button></header>
+  <div class="dialog-body"><h3>烽火剪辑 <span id="version" class="quiet"></span></h3><p id="update-info" class="hint" role="status"></p>
+    <div class="dialog-actions"><button id="check-update">检查更新</button><button id="download-update" hidden>下载更新</button><button id="install-update" hidden>安装并重启</button></div>
+    <div class="dialog-actions"><a id="logs" download="diagnostics.zip">下载诊断日志 ↓</a><button id="new-project">新建草稿</button><button id="quit" hidden>退出应用</button></div>
+    <p id="log-status" class="hint diagnostics-note"></p>
+  </div>
+</dialog>
+</body>
+</html>

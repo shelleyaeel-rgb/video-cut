@@ -21,10 +21,3 @@ def data_root():
 
 
 DATA_ROOT = data_root()
-
-
-def worker_command(name, *args):
-    if name not in ('picker', 'separator'):
-        raise ValueError('Unknown local worker')
-    prefix = [sys.executable, '--worker', name] if FROZEN else [sys.executable, '-m', f'videocut.{name}']
-    return [*prefix, *map(str, args)]

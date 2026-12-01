@@ -11,14 +11,6 @@ from videocut.preferences import Preferences
 
 
 class DesktopTests(unittest.TestCase):
-    def test_source_and_frozen_worker_dispatch(self):
-        with patch.object(paths, 'FROZEN', False):
-            self.assertEqual(paths.worker_command('separator', 'a', 'b')[1:], ['-m', 'videocut.separator', 'a', 'b'])
-        with patch.object(paths, 'FROZEN', True):
-            self.assertEqual(paths.worker_command('picker', 'video')[1:], ['--worker', 'picker', 'video'])
-        with self.assertRaises(ValueError):
-            paths.worker_command('untrusted')
-
     def test_frozen_data_is_outside_installation(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'LOCALAPPDATA': folder}, clear=True), patch.object(paths, 'FROZEN', True):
             self.assertEqual(paths.data_root(), Path(folder) / 'FenghuoClip')
@@ -62,7 +54,7 @@ class DesktopTests(unittest.TestCase):
             timer.return_value.start.assert_called_once()
             self.assertTrue(app.closing)
             with self.assertRaises(ValueError):
-                app.start('demo')
+                app.start('export', {'clips': []})
 
     def test_source_cannot_exit_through_desktop_api(self):
         with self.assertRaises(ValueError):

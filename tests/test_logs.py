@@ -140,20 +140,28 @@ class LogTests(IsolatedLogs):
 
 
 class TaskLogTests(IsolatedLogs):
+    def setUp(self):
+        super().setUp()
+        self.app = App(self.directory)
+        metadata = {'duration': 1, 'width': 160, 'height': 90, 'audio_tracks': []}
+        with patch('videocut.project_store.probe', return_value=metadata), patch('videocut.project_store.run'):
+            asset = self.app.project.import_stream(io.BytesIO(b'fixture'), 7, 'clip.mp4', 'video')
+        self.timeline = {'clips': [{'asset_id': asset['id']}]}
+
     def test_task_success_and_failure_have_ids_stage_and_traceback(self):
-        app = App()
-        def success(ctx):
+        app = self.app
+        def success(timeline, assets, output, ctx, **options):
             ctx.update('测试阶段', 50)
             return {'ready':True}
-        with patch('videocut.server.make_demo', side_effect=success):
-            ident = app.start('demo')['id']
+        with patch('videocut.server.render_timeline', side_effect=success):
+            ident = app.start('export', self.timeline)['id']
             app.jobs[ident]['_thread'].join(3)
         self.assertEqual(app.snapshot(ident)['state'], 'complete')
-        def failure(ctx):
+        def failure(timeline, assets, output, ctx, **options):
             ctx.update('失败之前', 12)
             raise ValueError(f'test-only {app.token}')
-        with patch('videocut.server.make_demo', side_effect=failure):
-            failed = app.start('demo')['id']
+        with patch('videocut.server.render_timeline', side_effect=failure):
+            failed = app.start('export', self.timeline)['id']
             app.jobs[failed]['_thread'].join(3)
         rows = self.records('tasks')
         self.assertEqual({r['task_id'] for r in rows}, {ident, failed})
@@ -167,13 +175,13 @@ class TaskLogTests(IsolatedLogs):
         app.close()
 
     def test_shutdown_cancels_and_waits_for_task_log(self):
-        app = App()
-        def waiting(ctx):
+        app = self.app
+        def waiting(timeline, assets, output, ctx, **options):
             ctx.update('等待取消', 20)
             ctx.cancelled.wait(3)
             ctx.check()
-        with patch('videocut.server.make_demo', side_effect=waiting):
-            ident = app.start('demo')['id']
+        with patch('videocut.server.render_timeline', side_effect=waiting):
+            ident = app.start('export', self.timeline)['id']
             app.close()
         self.assertFalse(app.jobs[ident]['_thread'].is_alive())
         self.assertEqual(app.snapshot(ident)['state'], 'cancelled')
@@ -184,7 +192,7 @@ class TaskLogTests(IsolatedLogs):
 class HttpLogTests(IsolatedLogs):
     def setUp(self):
         super().setUp()
-        self.app = App()
+        self.app = App(self.directory)
         self.server = ThreadingHTTPServer(('127.0.0.1',0), handler_for(self.app))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -206,25 +214,21 @@ class HttpLogTests(IsolatedLogs):
             return response.status, json.load(response)
 
     def test_invalid_input_has_correlated_diagnostics(self):
-        code, body = self.request('/api/probe', {'path':str(self.directory/'missing.mp4')})
+        code, body = self.request('/api/export', {'clips': [{'asset_id': 'invalid'}]})
         self.assertEqual(code, 400)
         rows = self.records('runtime')
         self.assertEqual(rows[0]['request_id'], body['request_id'])
-        self.assertEqual(rows[0]['route'], '/api/probe')
-        self.assertIn('missing.mp4', rows[0]['inputs']['path'])
+        self.assertEqual(rows[0]['route'], '/api/export')
+        self.assertEqual(rows[0]['inputs'], {'clips': 1})
         self.assertIn('Traceback', rows[0]['traceback'])
         code, body = self.request('/missing?token='+self.app.token)
         self.assertEqual(code, 404)
         self.assertNotIn(self.app.token, (self.store.directory/'runtime.log').read_text(encoding='utf-8'))
 
-    def test_unexpected_request_error_and_profile_failure_logged(self):
-        with patch('videocut.server.list_profiles', side_effect=AssertionError('unexpected-test')):
-            code, body = self.request('/api/state')
+    def test_project_failure_is_logged_with_request_id(self):
+        with patch.object(self.app.project, 'load', side_effect=AssertionError('unexpected-test')):
+            code, body = self.request('/api/project')
         self.assertEqual(code, 500)
-        self.assertIn('request_id', body)
-        with patch('videocut.server.local_file', return_value=self.directory/'video.mp4'), patch('videocut.server.save_profile', side_effect=ValueError('invalid rectangle')):
-            code, body = self.request('/api/profile', {'video':'test.mp4','rect':[0,0,0,0]})
-        self.assertEqual(code, 400)
         self.assertEqual(self.records('runtime')[-2]['request_id'], body['request_id'])
 
     def test_frontend_auth_redaction_limits_and_log_health(self):
@@ -285,9 +289,9 @@ class StartupLogTests(IsolatedLogs):
         self.assertEqual(record['event'], 'python_unavailable')
 
     def test_missing_dependency_and_tool(self):
-        with patch('videocut.launcher.importlib.import_module', side_effect=ImportError('missing-cv2')), contextlib.redirect_stderr(io.StringIO()):
+        with patch('videocut.launcher.importlib.import_module', side_effect=ImportError('missing-editor-module')), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(launcher.main([]), 1)
-        self.assertIn('missing-cv2', self.records('startup')[-1]['traceback'])
+        self.assertIn('missing-editor-module', self.records('startup')[-1]['traceback'])
         with patch('videocut.media.tool_path', side_effect=RuntimeError('missing-ffmpeg')), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(launcher.main([]), 1)
         self.assertIn('missing-ffmpeg', self.records('startup')[-1]['traceback'])
@@ -315,17 +319,15 @@ class StreamLogTests(IsolatedLogs):
         self.assertTrue(any(r['event']=='stderr' for r in rows))
         self.assertEqual(rows[-1]['outcome'], 'failed')
 
-    def test_detection_stream_failure_is_logged(self):
-        from videocut.demo import make_demo
-        from videocut.detect import detect_events, get_profile
-        from videocut.media import probe
-        spec = make_demo()
-        meta = probe(spec['video'])
-        with patch('videocut.detect.probe', return_value=meta):
-            with self.assertRaises(RuntimeError):
-                detect_events(self.directory/'missing-stream.mp4', get_profile('demo'), Context(task_id='stream-test'))
-        rows = [r for r in self.records('ffmpeg') if r.get('task_id')=='stream-test']
-        self.assertTrue(any(r['event']=='stderr' for r in rows))
+    def test_render_stream_failure_is_logged(self):
+        from videocut.montage import render_timeline
+        timeline = {'clips': [{'asset_id': 'missing'}]}
+        assets = {'missing': {'path': str(self.directory / 'missing.mp4'), 'duration': 1,
+                              'width': 160, 'height': 90, 'audio_tracks': []}}
+        with self.assertRaises(RuntimeError):
+            render_timeline(timeline, assets, self.directory / 'result.mp4', Context(task_id='stream-test'))
+        rows = [r for r in self.records('ffmpeg') if r.get('task_id') == 'stream-test']
+        self.assertTrue(any(r['event'] == 'stderr' for r in rows))
         self.assertEqual(rows[-1]['outcome'], 'failed')
 
 

@@ -8,7 +8,6 @@ import numpy as np
 
 from videocut.media import ffmpeg_args, probe, run
 from videocut.pipeline import generate, motion_blur_level
-from videocut.project_store import ProjectStore
 
 
 class MotionBlurTests(unittest.TestCase):
@@ -31,22 +30,16 @@ class MotionBlurTests(unittest.TestCase):
             run(ffmpeg_args() + ['-f', 'lavfi', '-i', picture, '-f', 'lavfi', '-i',
                                  'sine=frequency=440:sample_rate=48000:duration=6',
                                  '-c:v', 'ffv1', '-c:a', 'pcm_s16le', video])
-            store = ProjectStore(root / 'sessions.sqlite')
-            session = store.create_session(source_path=video)['id']
-            store.upsert_marker(session, {'time': 3., 'end': 3.2, 'source': 'manual'})
-            metadata = probe(video)
-            self.assertEqual(metadata['source_fps'], 60.)
-            store.finalize_asset(session, metadata=metadata)
+            self.assertEqual(probe(video)['source_fps'], 60.)
 
-            def export(preset, level, mode='montage'):
-                spec, source = store.build_generation_spec(session, {
-                    'target': 5, 'effect_preset': preset, 'motion_blur': level}, mode=mode)
-                return generate(spec, recording_source=source)
+            def export(preset, level):
+                return generate({'video': str(video), 'target': 5, 'effect_preset': preset, 'motion_blur': level})
 
             def decode(movie, args):
                 return run(ffmpeg_args() + ['-i', movie['output'], *args, '-'])
 
-            with patch('videocut.pipeline.ROOT', root):
+            with patch('videocut.pipeline.ROOT', root), \
+                    patch('videocut.pipeline.detect_events', return_value=[{'time': 3., 'end': 3.2}]):
                 for preset, levels in [('none', ('off', 'light', 'medium', 'strong')),
                                        ('fast_finish', ('off', 'strong'))]:
                     with self.subTest(preset=preset):
@@ -73,5 +66,3 @@ class MotionBlurTests(unittest.TestCase):
                             intermediate_pixels.append(stripe[black_pixels].mean())
                         self.assertTrue(all(b > a + .5 for a, b in zip(intermediate_pixels, intermediate_pixels[1:])),
                                         intermediate_pixels)
-                collection = export('fast_finish', 'strong', mode='collection')
-                self.assertEqual(collection['settings']['motion_blur'], 'off')

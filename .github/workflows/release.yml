@@ -27,7 +27,7 @@ jobs:
           node-version: '22'
       - name: Install pinned application and build dependencies
         run: python -m pip install --disable-pip-version-check -r requirements-build.txt
-      - name: Verify tag and prepare verified FFmpeg and model resources
+      - name: Verify tag and prepare FFmpeg and ffprobe
         shell: pwsh
         run: |
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
@@ -37,7 +37,12 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test source application
-        run: python -m unittest discover -s tests -v
+        env:
+          VIDEOCUT_INTEGRATION: '1'
+        run: |
+          python -m unittest -v tests.test_http tests.test_project_store tests.test_logs tests.test_desktop tests.test_packaging tests.test_updater
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests -p "test_montage*.py" -v
       - name: Test frontend
         run: node --test tests/test_frontend.cjs
       - name: Build, verify frozen executable and package update

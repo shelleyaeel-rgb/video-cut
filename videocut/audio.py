@@ -11,7 +11,6 @@ import wave
 
 from .audio_model import ENGINE_VERSION, MODEL_SHA256, SAMPLE_RATE, require_model
 from .media import ROOT, LoggedProcess, ffmpeg_args, run
-from .paths import worker_command
 
 VOICE_MODES = ('keep','game_track','reduce')
 MUSIC_VOICE_MODES = ('keep','instrumental')
@@ -31,7 +30,7 @@ def validate_modes(spec, *, has_music=True):
             if isinstance(value,bool) or float(value) != track or not 0 <= track <= 63:
                 raise ValueError()
         except (TypeError,ValueError,OverflowError):
-            raise ValueError('请选择 OBS 单独录制的游戏音轨。') from None
+            raise ValueError('请选择源文件中单独保存游戏声音的音轨。') from None
     if voice == 'reduce' or music == 'instrumental':
         require_model()
     return {'voice_mode':voice,'music_voice_mode':music,'game_audio_track':track}
@@ -97,7 +96,7 @@ def reduce_voice(source, destination, ctx, label, low, high):
     progress = destination.with_suffix('.progress.json')
     ctx.update(label,low,'CPU 正在加载人声模型，可随时取消')
     started = time.monotonic()
-    command = worker_command('separator', source, destination, progress)
+    command = [sys.executable, '-m', 'videocut.separator', source, destination, progress]
     with LoggedProcess(command,ctx) as child:
         last = None
         while True:

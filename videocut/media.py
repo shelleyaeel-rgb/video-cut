@@ -14,8 +14,8 @@ from . import logs
 from .paths import DATA_ROOT, RESOURCE_ROOT
 
 ROOT = DATA_ROOT
-VIDEO_SUFFIXES = {'.mp4', '.mkv', '.mov', '.avi', '.webm', '.m4v', '.ts'}
-AUDIO_SUFFIXES = VIDEO_SUFFIXES | {'.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg'}
+VIDEO_SUFFIXES = {'.mp4', '.mkv', '.mov', '.avi', '.webm', '.m4v', '.ts', '.mts', '.m2ts'}
+AUDIO_SUFFIXES = VIDEO_SUFFIXES | {'.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg', '.opus', '.wma', '.aif', '.aiff'}
 
 
 class Cancelled(RuntimeError):
@@ -198,7 +198,23 @@ def probe(path, ctx=None):
         source_fps = float(Fraction(video.get('avg_frame_rate', '0/1')))
     except (TypeError, ValueError, ZeroDivisionError):
         source_fps = 0.
-    return {'duration': duration, 'width': video.get('width', 0), 'height': video.get('height', 0), 'source_fps': source_fps, 'video_codec': video.get('codec_name'), 'color_transfer': video.get('color_transfer'), 'audio_tracks': [{'index': i, 'codec': s.get('codec_name'), 'channels': s.get('channels'), 'title': s.get('tags', {}).get('title', f'音轨 {i + 1}')} for i, s in enumerate(audios)]}
+    width, height = video.get('width', 0), video.get('height', 0)
+    display_width, display_height = width, height
+    try:
+        aspect = Fraction(video.get('sample_aspect_ratio', '1:1').replace(':', '/'))
+        if aspect > 0:
+            display_width = round(width * aspect)
+    except (ValueError, ZeroDivisionError):
+        pass
+    rotation = next((item['rotation'] for item in video.get('side_data_list', []) if 'rotation' in item),
+                    video.get('tags', {}).get('rotate', 0))
+    if round(float(rotation) / 90) % 2:
+        display_width, display_height = display_height, display_width
+    return {'duration': duration, 'width': width, 'height': height, 'display_width': display_width,
+            'display_height': display_height, 'source_fps': source_fps, 'video_codec': video.get('codec_name'),
+            'color_transfer': video.get('color_transfer'), 'audio_tracks': [
+                {'index': i, 'codec': s.get('codec_name'), 'channels': s.get('channels'),
+                 'title': s.get('tags', {}).get('title', f'音轨 {i + 1}')} for i, s in enumerate(audios)]}
 
 
 def preview_frame(path, time, ctx=None):

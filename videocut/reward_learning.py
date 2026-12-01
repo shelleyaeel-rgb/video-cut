@@ -1,5 +1,8 @@
 """Learn explicit personal XP wording from human-reviewed frames on this machine."""
 from collections import Counter
+import hashlib
+import json
+from pathlib import Path
 import math
 import re
 import time
@@ -9,7 +12,6 @@ import cv2
 
 from .autodetect import _engine
 from .media import Cancelled, Context
-from .timeline import file_signature
 from .warfare import _REWARD, _icon_bottom, reward_box, warfare_roi
 
 
@@ -21,6 +23,15 @@ _BONUSES = ('助', '连', '被', '增益', '累计', '累积', '任务', '挑战
 _MAX_SAMPLES = 8
 _BUDGET_SECONDS = 20
 _OFFSETS = (0., -.25, .25, -.5, .5)
+
+
+def file_signature(path):
+    source = Path(path).resolve()
+    stat = source.stat()
+    if not source.is_file() or stat.st_size <= 0:
+        raise ValueError('素材文件为空或不存在。')
+    payload = [str(source), stat.st_size, stat.st_mtime_ns]
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode('utf-8')).hexdigest()
 
 
 def split_learning_reward(text):

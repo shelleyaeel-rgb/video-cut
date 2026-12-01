@@ -1,11 +1,10 @@
-"""Packaged desktop entry point, local workers and frozen-build diagnostics."""
+"""Packaged desktop entry point and frozen-build diagnostics."""
 from __future__ import annotations
 
 import argparse
 import json
 import os
 from pathlib import Path
-import runpy
 import sys
 import tempfile
 import threading
@@ -52,39 +51,17 @@ def message(text):
         print(text, file=sys.stderr)
 
 
-def _self_test(ai=False):
-    """Exercise the actual frozen imports, HTTP resources and video pipeline."""
+def _self_test():
+    """Check the packaged interface and decode a montage made from generated media."""
     import urllib.request
-    from . import __version__
-    from .audio_model import require_model
-    from .autodetect import _engine, status as detection_status
-    from .demo import make_demo
-    from .media import Context, probe, run, tool_path
-    from .paths import DATA_ROOT, RESOURCE_ROOT, worker_command
-    from .pipeline import generate
+    from . import __version__, logs
+    from .media import ffmpeg_args, probe, run, tool_path
+    from .montage import render_timeline
+    from .paths import DATA_ROOT, RESOURCE_ROOT
+    from .project_store import empty_timeline
     from .server import App, LocalHTTPServer, handler_for
-    from . import logs
-    require_model(verify=True)
+
     report = {'version': __version__, 'data_dir': str(DATA_ROOT), 'resources': str(RESOURCE_ROOT)}
-    import numpy as np
-    _engine(Context())(np.zeros((96, 320, 3), dtype=np.uint8), use_cls=False)
-    report['automatic_detection'] = detection_status()
-    from .capture_backend import backend_status, list_capture_devices
-    report['capture'] = backend_status()
-    if not report['capture']['available']:
-        raise RuntimeError(report['capture']['reason'])
-    devices = list_capture_devices()
-    report['capture']['source_count'] = len(devices['sources'])
-    from .realtime import Detector
-    detector = Detector().start()
-    try:
-        detector.push(np.zeros((540, 960, 3), dtype=np.uint8), 0.)
-        detector_report = detector.stop(timeout=15)
-        if detector_report.get('state') in ('failed', 'needs_rescan'):
-            raise RuntimeError('Frozen detection worker failed: ' + str(detector_report))
-        report['realtime_worker'] = detector_report.get('state')
-    finally:
-        detector.stop(timeout=2)
     report['ffmpeg'] = run([tool_path('ffmpeg'), '-version'], timeout=15).decode(errors='replace').splitlines()[0]
     app = App()
     server = LocalHTTPServer(('127.0.0.1', 0), handler_for(app))
@@ -100,21 +77,30 @@ def _self_test(ai=False):
         request = urllib.request.Request(url + '/api/state', headers={'X-Session-Token': app.token})
         with urllib.request.urlopen(request, timeout=10) as response:
             report['api'] = json.load(response)['version']
-        spec = make_demo()
-        result = generate(spec, Context(), 'desktop-self-test')
-        report['video'] = probe(result['output'])
-        run([tool_path('ffmpeg'), '-v', 'error', '-i', result['output'], '-f', 'null', '-'], timeout=120)
-        if ai:
-            import wave
-            source = DATA_ROOT / 'work' / 'self-test.wav'
-            destination = source.with_name('self-test-separated.wav')
-            progress = source.with_suffix('.json')
-            with wave.open(str(source), 'wb') as output:
-                output.setparams((2, 2, 44100, 0, 'NONE', 'not compressed'))
-                output.writeframes(b'\0' * (44100 * 4 // 10))
-            run(worker_command('separator', source, destination, progress), timeout=120)
-            assert destination.is_file(), 'Frozen AI worker failed'
-            report['ai_worker'] = json.loads(progress.read_text())['phase']
+        with tempfile.TemporaryDirectory(prefix='montage-') as folder:
+            work = Path(folder)
+            video, music, output = work / 'sample.mp4', work / 'music.wav', work / 'montage.mp4'
+            run(ffmpeg_args() + ['-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=30:d=2',
+                                 '-c:v', 'libx264', '-pix_fmt', 'yuv420p', video], timeout=20)
+            run(ffmpeg_args() + ['-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+                                 '-c:a', 'pcm_s16le', music], timeout=20)
+            assets = {ident: {**probe(path), 'id': ident, 'kind': kind, 'path': str(path)}
+                      for ident, path, kind in [('video', video, 'video'), ('music', music, 'audio')]}
+            timeline = empty_timeline()
+            timeline['clips'] = [{'asset_id': 'video', 'start': 0, 'end': 1},
+                                 {'asset_id': 'video', 'start': 1, 'end': 2}]
+            timeline['music'] = [{'asset_id': 'music'}]
+            render_timeline(timeline, assets, output)
+            report['video'] = probe(output)
+            if not report['video']['audio_tracks'] or abs(report['video']['duration'] - 40 / 30) > .04:
+                raise RuntimeError('混剪自检未得到预期的时长和音轨。')
+            run(ffmpeg_args() + ['-xerror', '-i', output, '-f', 'null', '-'], timeout=120)
+            frames = run(ffmpeg_args() + ['-i', output, '-an', '-vf', 'scale=8:8', '-pix_fmt', 'rgb24',
+                                          '-f', 'rawvideo', '-'], timeout=30)
+            stride = 8 * 8 * 3
+            if len(frames) != 40 * stride or max(frames[:stride]) < 40 or max(frames[-stride:]) > 8:
+                raise RuntimeError('默认方案自检未得到预期的画面或全黑尾帧。')
+            report['ending_black'] = True
         report['ok'] = True
         return report
     finally:
@@ -155,8 +141,8 @@ def _run_window(args):
 
                 def closing(*unused):
                     with app.lock:
-                        if app.active or app.recording_busy:
-                            message('任务仍在处理中。请先结束录制，或等待/取消剪辑任务后再退出。')
+                        if app.active:
+                            message('正在生成视频。请等待任务完成，或取消任务后再退出。')
                             return False
                         app.closing = True
                     return True
@@ -188,31 +174,22 @@ def main(argv=None):
     import multiprocessing
     multiprocessing.freeze_support()
     args_list = list(sys.argv[1:] if argv is None else argv)
-    # Windowed PyInstaller intentionally gives us no console streams. Worker
-    # results use files, while exceptions are recorded by the desktop logger.
+    # Windowed builds have no console streams.
     for stream in ('stdout', 'stderr'):
         if getattr(sys, stream) is None:
             setattr(sys, stream, open(os.devnull, 'w', encoding='utf-8'))
-    if len(args_list) >= 2 and args_list[0] == '--worker':
-        name = args_list[1]
-        if name not in ('picker', 'separator'):
-            return 2
-        sys.argv = [f'videocut.{name}', *args_list[2:]]
-        runpy.run_module(f'videocut.{name}', run_name='__main__')
-        return 0
     parser = argparse.ArgumentParser(description='烽火剪辑 Windows 桌面版')
     parser.add_argument('--port', type=int, default=0)
     parser.add_argument('--browser', action='store_true')
     parser.add_argument('--self-test', action='store_true')
-    parser.add_argument('--self-test-ai', action='store_true')
     parser.add_argument('--result', type=Path)
     parser.add_argument('--update-health', type=Path)
     args = parser.parse_args(args_list)
-    if args.self_test or args.self_test_ai:
+    if args.self_test:
         with tempfile.TemporaryDirectory(prefix='fenghuo-smoke-') as directory:
             os.environ['VIDEOCUT_DATA_DIR'] = directory
             try:
-                report = _self_test(args.self_test_ai)
+                report = _self_test()
             except Exception:
                 import traceback
                 report = {'ok': False, 'error': traceback.format_exc()}

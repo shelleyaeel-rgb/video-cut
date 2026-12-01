@@ -1,4 +1,4 @@
-param([string]$Python = '', [switch]$SkipDownload, [string]$PackageMirror = '')
+param([string]$Python = '', [switch]$SkipDownload)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $projectRoot
@@ -12,16 +12,18 @@ if (-not (Test-Path -LiteralPath '.venv\Scripts\python.exe')) {
     & $Python -m venv .venv
     if ($LASTEXITCODE -ne 0) { throw 'Cannot create the virtual environment.' }
 }
-if ($SkipDownload) {
-    & '.\.venv\Scripts\python.exe' -m pip install --no-index --find-links work/downloads -r requirements.txt
-} else {
-    if ($PackageMirror) {
-        & '.\.venv\Scripts\python.exe' scripts/download_tools.py --mirror $PackageMirror
-    } else {
-        & '.\.venv\Scripts\python.exe' scripts/download_tools.py
-    }
+if (-not $SkipDownload) {
+    & '.\.venv\Scripts\python.exe' scripts/download_tools.py
+    if ($LASTEXITCODE -ne 0) { throw 'FFmpeg installation failed.' }
 }
-if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
-& '.\.venv\Scripts\python.exe' -c "from videocut.media import tool_path; import subprocess; print(subprocess.check_output([str(tool_path('ffmpeg')), '-version'], text=True).splitlines()[0])"
+$checkTools = @'
+import subprocess
+from videocut.media import tool_path
+
+for name in ('ffmpeg', 'ffprobe'):
+    version = subprocess.check_output([tool_path(name), '-version'], text=True)
+    print(version.splitlines()[0])
+'@
+& '.\.venv\Scripts\python.exe' -c $checkTools
 if ($LASTEXITCODE -ne 0) { throw 'Tool verification failed.' }
 Write-Host 'Environment ready. Run start.cmd.'

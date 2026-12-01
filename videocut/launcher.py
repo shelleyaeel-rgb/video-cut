@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import importlib
-import importlib.metadata
 import os
 import platform
 import sys
@@ -16,19 +15,13 @@ def main(argv=None):
         logs.event('startup', 'startup_started', version=__version__, python=sys.version, executable=sys.executable, platform=platform.platform(), pid=os.getpid())
         try:
             server = importlib.import_module('videocut.server')
-            versions = {}
-            for name in ('numpy', 'opencv-python', 'opencv-python-headless', 'rapidocr-onnxruntime'):
-                try:
-                    versions[name] = importlib.metadata.version(name)
-                except importlib.metadata.PackageNotFoundError:
-                    versions[name] = 'not installed'
             from .media import run, tool_path
             tools = {}
             for name in ('ffmpeg', 'ffprobe'):
                 path = tool_path(name)
                 version = run([path, '-version'], timeout=10).decode('utf-8', errors='replace').splitlines()[0]
                 tools[name] = {'path': str(path), 'version': version}
-            logs.event('startup', 'environment_ready', dependencies=versions, tools=tools)
+            logs.event('startup', 'environment_ready', tools=tools)
             server.main(argv)
             return 0
         except KeyboardInterrupt:

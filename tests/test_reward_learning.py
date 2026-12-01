@@ -7,8 +7,7 @@ import cv2
 import numpy as np
 
 from videocut.media import Cancelled, Context
-from videocut.reward_learning import learn_reward_terms, split_learning_reward
-from videocut.timeline import file_signature
+from videocut.reward_learning import file_signature, learn_reward_terms, split_learning_reward
 from videocut.warfare import WarfareDetector, warfare_roi
 
 

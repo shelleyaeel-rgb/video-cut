@@ -7,14 +7,13 @@ if __name__ == '__main__':
     raise SystemExit(launch())
 
 import argparse
-import base64
 import json
 import mimetypes
 import os
 import re
 import secrets
 import socket
-import sqlite3
+import tempfile
 import threading
 import time
 import uuid
@@ -24,21 +23,18 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__, logs
-from .audio_model import status as audio_status
-from .autodetect import status as detection_status
-from .demo import make_demo
-from .detect import list_profiles, save_profile, prepare_template, mask_preview, saved_template_preview, update_template
-from .media import ROOT, Cancelled, Context, local_file, preview_frame, probe, run, tool_path
-from .pipeline import generate, validate
-from .profile_test import test_profile, validate_profile_test
-from .scan_cache import FullScanCache
-from .paths import RESOURCE_ROOT, worker_command
+from .media import ROOT, Cancelled, Context, tool_path
+from .montage import DEFAULT_PRESET, render_timeline, validate_timeline
+from .paths import RESOURCE_ROOT
+from .project_store import ProjectStore
 from .updater import UpdateManager
-from .preferences import DEFAULT_EFFECT_PRESET, Preferences
 
 
 class App:
-    def __init__(self):
+    def __init__(self, root=None):
+        self.root = Path(root) if root is not None else ROOT
+        self.project = ProjectStore(self.root / "data" / "montage")
+        self._preview_dir = None
         self.token = secrets.token_urlsafe(32)
         logs.store().add_secret(self.token)
         self.lock = threading.RLock()
@@ -48,51 +44,23 @@ class App:
         self.closing = False
         self.client_reports = []
         self.updater = UpdateManager()
-        self.preferences = Preferences()
         self.desktop = False
         self.request_exit = None
-        self.full_scan_cache = FullScanCache()
-        self._recording = None
 
-    @property
-    def recording(self):
-        with self.lock:
-            if self._recording is None:
-                from .recording import RecordingManager
-                self._recording = RecordingManager()
-            return self._recording
+    def url(self, ident):
+        return f'/media/{ident}?token={self.token}'
 
-    @property
-    def recording_busy(self):
-        return bool(self._recording and self._recording.busy)
+    def asset_view(self, asset):
+        ident = asset['id']
+        thumbnail = self.project.directory / f'{ident}.jpg'
+        return {'id': ident, 'kind': asset['kind'], 'name': asset['name'],
+                'duration': asset['duration'], 'width': asset.get('display_width', asset['width']),
+                'height': asset.get('display_height', asset['height']), 'has_audio': bool(asset['audio_tracks']),
+                'url': self.url(ident), 'thumbnail': f'/thumbnail/{ident}?token={self.token}' if thumbnail.is_file() else None}
 
-    def start_recording(self, options):
-        with self.lock:
-            if self.closing or self.active:
-                raise ValueError('请先完成或取消当前任务后开始录制。')
-            montage = options.get('auto_montage', {})
-            if isinstance(montage, dict):
-                options = {**options, 'auto_montage': self.with_default_preset(montage)}
-            return self.recording.start(options)
-
-    def with_default_preset(self, options):
-        if not isinstance(options, dict):
-            return options
-        saved = self.preferences.get()
-        defaults = {'motion_blur': saved.get('motion-blur', 'off')}
-        if 'strength' not in options:
-            defaults['effect_preset'] = saved.get('default-effect-preset', DEFAULT_EFFECT_PRESET)
-        return {**defaults, **options}
-
-    def recording_project_view(self, project):
-        montage = project.get('auto_montage')
-        if montage and montage.get('state') == 'complete':
-            output = Path(montage['output'])
-            if output.is_file():
-                montage['media_id'] = self.register(output)
-            else:
-                montage['message'] = '成片文件已移动或删除，可从工程重新导出。'
-        return project
+    def project_view(self):
+        assets, timeline = self.project.load()
+        return {'assets': [self.asset_view(asset) for asset in assets], 'timeline': timeline}
 
     def begin_exit(self, update=False):
         with self.lock:
@@ -100,7 +68,7 @@ class App:
                 raise ValueError('请从桌面版使用此操作。')
             if self.closing:
                 raise ValueError('应用正在退出。')
-            if self.active or self.recording_busy:
+            if self.active:
                 raise ValueError('任务正在运行，请等待完成或取消后再退出或更新。')
             self.closing = True
             try:
@@ -124,20 +92,29 @@ class App:
             self.media[ident] = path
             return ident
 
-    def start(self, kind, spec=None, *, recording_source=None):
+    def start(self, kind, spec=None):
         with self.lock:
             if self.closing:
                 raise ValueError('服务正在关闭，请稍后重新启动。')
-            if self.active or self.recording_busy:
+            if self.active:
                 raise ValueError('已有任务正在处理，请等待完成或取消后重试。')
+            if kind not in ('preview', 'export'):
+                raise ValueError('未知的剪辑任务。')
+            assets = self.project.timeline_assets(spec)
+            validate_timeline(spec, assets)
             ident = uuid.uuid4().hex
+            if kind == 'preview':
+                if self._preview_dir is None:
+                    work = self.root / 'work'
+                    work.mkdir(parents=True, exist_ok=True)
+                    self._preview_dir = tempfile.TemporaryDirectory(prefix='montage-preview-', dir=work, ignore_cleanup_errors=True)
+                destination = Path(self._preview_dir.name) / f'{ident}.mp4'
+            else:
+                folder = self.root / 'outputs'
+                folder.mkdir(parents=True, exist_ok=True)
+                destination = folder / f"montage-{time.strftime('%Y%m%d-%H%M%S')}-{ident[:8]}.mp4"
             self.active = ident
             job = {'id': ident, 'kind': kind, 'state': 'running', 'stage': '准备中', 'progress': 0, 'detail': '', 'result': None, 'error': None}
-            if kind.startswith('recording_'):
-                job['recording_session_id'] = spec.get('session_id')
-            if recording_source is not None:
-                job['recording_session_id'] = recording_source.session_id
-                job['recording_mode'] = recording_source.mode
             self.jobs[ident] = job
 
             def update(stage, progress, detail):
@@ -152,30 +129,15 @@ class App:
                 with logs.scope(**{**parent, 'task_id': ident}):
                     logs.event('tasks', 'task_started', kind=kind, settings=diagnostic_inputs(spec or {}))
                     try:
-                        if kind == 'demo':
-                            result = make_demo(ctx)
-                        elif kind == 'profile_test':
-                            result = test_profile(spec, ctx, cache=self.full_scan_cache)
-                        elif kind == 'recording_preview':
-                            from .recording import preview_recording
-                            session = self.recording.store.get_session(spec['session_id'])
-                            result = preview_recording(session, spec['start'], spec['end'], ctx)
-                        elif kind == 'recording_recover':
-                            from .recording import recover_recording
-                            result = recover_recording(self.recording.store, spec['session_id'], ctx)
-                        elif kind == 'recording_rescan':
-                            from .recording import rescan_recording
-                            result = rescan_recording(self.recording.store, spec['session_id'], ctx)
-                        elif recording_source is not None:
-                            result = generate(spec, ctx, ident, recording_source=recording_source)
-                        else:
-                            result = generate(spec, ctx, ident, detection_cache=self.full_scan_cache)
-                        ctx.check()
-                        if kind in ('generate', 'recording_preview'):
-                            result['media_id'] = self.register(Path(result['output']))
+                        result = render_timeline(spec, assets, destination, ctx, preview=kind == 'preview')
                         with self.lock:
-                            job.update(state='complete', progress=100, result=result)
+                            ctx.check()
+                            media_id = self.register(destination)
+                            url = self.url(media_id)
+                            result.update(media_id=media_id, url=url, download_url=url + '&download=1', output=str(destination))
+                            job.update(state='complete', stage='已完成', progress=100, result=result)
                     except Cancelled as exc:
+                        destination.unlink(missing_ok=True)
                         with self.lock:
                             job.update(state='cancelled', stage='已取消', error=str(exc))
                     except Exception as exc:
@@ -215,8 +177,8 @@ class App:
         deadline = time.monotonic() + 5
         for thread in threads:
             thread.join(max(0, deadline-time.monotonic()))
-        if self._recording:
-            self._recording.close()
+        if self._preview_dir and not any(thread.is_alive() for thread in threads):
+            self._preview_dir.cleanup()
         remaining = sum(thread.is_alive() for thread in threads)
         logs.event('runtime', 'workers_stopped', remaining=remaining)
 
@@ -235,8 +197,8 @@ class App:
 
 def diagnostic_inputs(data):
     """Only include configuration fields, never image data or request headers."""
-    keys = ('video', 'music', 'path', 'audio', 'profile', 'time', 'rect', 'name', 'target', 'music_start', 'game_volume', 'music_volume', 'strength', 'threshold', 'audio_track', 'encoder', 'kind', 'id', 'voice_mode', 'music_voice_mode', 'game_audio_track', 'start', 'duration', 'profile_id', 'template_id', 'template_name', 'role', 'event_type', 'mask_mode', 'cutoff', 'sample_threshold', 'enabled')
-    return {k: data[k] if isinstance(data[k], (int, float, bool, type(None))) else logs.store().clean(str(data[k]))[:2048] for k in keys if k in data}
+    return {key: len(data[key]) for key in ('assets', 'clips', 'music') if isinstance(data.get(key), list)}
+
 
 
 class LocalHTTPServer(ThreadingHTTPServer):
@@ -265,7 +227,7 @@ def handler_for(app):
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('X-Frame-Options', 'DENY')
             self.send_header('Referrer-Policy', 'no-referrer')
-            self.send_header('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; media-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'")
+            self.send_header('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'")
             for k, v in (extra or {}).items():
                 self.send_header(k, v)
             self.end_headers()
@@ -317,7 +279,7 @@ def handler_for(app):
                 html = (RESOURCE_ROOT / 'web' / 'index.html').read_text(encoding='utf-8').replace('__SESSION_TOKEN__', app.token)
                 self.send_bytes(html.encode('utf-8'), 'text/html; charset=utf-8')
                 return
-            if parsed.path in ('/app.js', '/recording.js', '/style.css'):
+            if parsed.path in ('/app.js', '/style.css'):
                 file = RESOURCE_ROOT / 'web' / parsed.path[1:]
                 self.send_bytes(file.read_bytes(), 'text/javascript; charset=utf-8' if file.suffix == '.js' else 'text/css; charset=utf-8')
                 return
@@ -325,36 +287,35 @@ def handler_for(app):
                 self.json({'error': '本地会话已失效，请刷新页面。'}, 403)
                 return
             if parsed.path == '/api/state':
-                self.json({'version': __version__, 'profiles': list_profiles(), 'active': app.active, 'active_kind': app.jobs.get(app.active, {}).get('kind'), 'active_recording_mode': app.jobs.get(app.active, {}).get('recording_mode'), 'output_dir': str(ROOT / 'outputs'), 'data_dir': str(ROOT), 'desktop': app.desktop, 'logs': logs.store().status(), 'audio': audio_status(), 'auto_detection': detection_status()})
+                with app.lock:
+                    self.json({'version': __version__, 'active': app.active, 'active_kind': app.jobs.get(app.active, {}).get('kind'),
+                               'default_preset': DEFAULT_PRESET, 'output_dir': str(app.root / 'outputs'),
+                               'desktop': app.desktop, 'logs': logs.store().status()})
             elif parsed.path == '/api/update':
                 self.json(app.updater.status())
-            elif parsed.path == '/api/preferences':
-                self.json(app.preferences.get())
-            elif parsed.path == '/api/recording':
-                self.json(app.recording.status())
-            elif parsed.path == '/api/recording/capabilities':
-                self.json(app.recording.capabilities())
-            elif parsed.path == '/api/recording/sources':
-                self.json({'sources': app.recording.sources()})
-            elif parsed.path == '/api/recordings':
-                self.json({'sessions': app.recording.store.list_sessions()})
-            elif parsed.path == '/api/recording/project':
-                project = app.recording.store.get_session(query.get('id', [''])[0])
-                self.json(app.recording_project_view(project))
+            elif parsed.path == '/api/project':
+                self.json(app.project_view())
             elif parsed.path == '/api/job':
                 self.json(app.snapshot(query.get('id', [''])[0]))
-            elif parsed.path == '/api/template-image':
-                self.send_bytes(saved_template_preview(query.get('profile', [''])[0], query.get('template', [''])[0]), 'image/png')
             elif parsed.path == '/api/logs.zip':
                 self.send_bytes(logs.store().archive(), 'application/zip', extra={'Content-Disposition': 'attachment; filename="videocut-logs.zip"'})
-            elif parsed.path == '/media':
-                self.serve_media(query.get('id', [''])[0])
+            elif re.fullmatch(r'/media/[0-9a-f]{32}', parsed.path):
+                self.serve_media(parsed.path.split('/')[-1], query.get('download') == ['1'])
+            elif re.fullmatch(r'/thumbnail/[0-9a-f]{32}', parsed.path):
+                path = app.project.directory / (parsed.path.split('/')[-1] + '.jpg')
+                if path.is_file():
+                    self.send_bytes(path.read_bytes(), 'image/jpeg')
+                else:
+                    self.json({'error': '没有可用缩略图。'}, 404)
             else:
                 self.json({'error': '接口不存在。'}, 404)
 
-        def serve_media(self, ident):
+        def serve_media(self, ident, download=False):
             with app.lock:
                 path = app.media.get(ident)
+            if path is None:
+                asset = app.project.asset(ident)
+                path = Path(asset['path']) if asset else None
             if path is None or not path.is_file():
                 self.json({'error': '媒体不存在。'}, 404)
                 return
@@ -380,6 +341,8 @@ def handler_for(app):
             self.send_header('Content-Type', mimetypes.guess_type(path.name)[0] or 'video/mp4')
             self.send_header('Content-Length', str(end-start+1))
             self.send_header('Accept-Ranges', 'bytes')
+            if download:
+                self.send_header('Content-Disposition', f'attachment; filename="{path.name}"')
             self.send_header('Cache-Control', 'no-store')
             if code == 206:
                 self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
@@ -406,51 +369,32 @@ def handler_for(app):
                     self.rfile.read(length)
                 self.json({'error': '请求未授权，请刷新本机页面。'}, 403)
                 return
-            if not 0 < length <= 65536:
+            parsed = urlparse(self.path)
+            route = parsed.path
+            if app.closing:
+                raise ValueError('应用正在退出，请稍后重新打开。')
+            if route == '/api/assets':
+                query = parse_qs(parsed.query)
+                asset = app.project.import_stream(self.rfile, length, query.get('name', [''])[0], query.get('type', [''])[0])
+                self.json(app.asset_view(asset), 201)
+                return
+            if not 0 < length <= 4 * 1024 * 1024:
                 raise ValueError('请求大小无效。')
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
                 raise ValueError('请求格式无效。')
             self.inputs = diagnostic_inputs(data)
-            route = urlparse(self.path).path
-            if app.closing:
-                raise ValueError('应用正在退出，请稍后重新打开。')
-            if route == '/api/recording/start':
-                self.json(app.start_recording(data), 202)
-            elif route == '/api/recording/stop':
-                self.json(app.recording.stop(), 202)
-            elif route == '/api/recording/mark':
-                self.json(app.recording.manual_marker())
-            elif route == '/api/recording/selection':
-                if app.recording_busy:
-                    raise ValueError('请停止录制后整理片段。')
-                project = app.recording.store.update_selection(data.get('session_id'), data.get('selected_ids', []),
-                    expected_revision=data.get('revision'), pre=data.get('pre'), post=data.get('post'))
-                self.json(app.recording_project_view(project))
-            elif route == '/api/recording/add-marker':
-                if app.recording_busy:
-                    raise ValueError('录制中请使用实时标记按钮。')
-                self.json(app.recording.store.add_review_marker(
-                    data.get('session_id'), data.get('time', -1), feedback=data.get('feedback'),
-                    event_type=data.get('event_type', 'other')))
-            elif route == '/api/recording/remove-feedback':
-                if app.recording_busy:
-                    raise ValueError('请停止录制后整理漏标样本。')
-                self.json(app.recording_project_view(app.recording.store.remove_feedback(
-                    data.get('session_id'), data.get('marker_id'))))
-            elif route in ('/api/recording/preview', '/api/recording/recover', '/api/recording/rescan'):
-                session = app.recording.store.get_session(data.get('session_id'))
-                kind = 'recording_' + route.rsplit('/', 1)[-1]
-                if kind != 'recording_recover' and session['state'] != 'ready':
-                    raise ValueError('请先停止录制或恢复录像。')
-                self.json(app.start(kind, data), 202)
-            elif route == '/api/recording/generate':
-                mode = data.get('mode', 'collection')
-                options = data.get('options')
-                if mode == 'montage':
-                    options = app.with_default_preset({} if options is None else options)
-                spec, source = app.recording.store.build_generation_spec(data.get('session_id'), options, mode=mode)
-                self.json(app.start('generate', spec, recording_source=source), 202)
+            if route == '/api/project':
+                app.project.save(data.get('assets'), data.get('timeline'))
+                self.json({'ok': True})
+            elif route == '/api/project/reset':
+                with app.lock:
+                    if app.active:
+                        raise ValueError('请先结束预览或导出任务，再新建草稿。')
+                    app.project.reset()
+                self.json({'ok': True})
+            elif route in ('/api/export', '/api/preview'):
+                self.json(app.start(route.split('/')[-1], data), 202)
             elif route == '/api/update/check':
                 self.json(app.updater.check(), 202)
             elif route == '/api/update/download':
@@ -459,63 +403,9 @@ def handler_for(app):
                 self.json(app.begin_exit(update=True), 202)
             elif route == '/api/quit':
                 self.json(app.begin_exit(), 202)
-            elif route == '/api/preferences':
-                self.json(app.preferences.save(data))
-            elif route == '/api/probe':
-                path = local_file(data.get('path', ''), data.get('audio', False))
-                result = probe(path)
-                if result.get('width') and not data.get('audio'):
-                    try:
-                        result['recording_project'] = app.recording.store.find_marked_recording(path)
-                    except (OSError, sqlite3.Error) as exc:
-                        logs.failure('runtime', 'recording_project_lookup_failed', exc)
-                result['media_id'] = app.register(path)
-                self.json(result)
-            elif route == '/api/frame':
-                path = local_file(data.get('video', ''))
-                self.json({'image': 'data:image/png;base64,' + base64.b64encode(preview_frame(path, float(data.get('time', 0)))).decode('ascii')})
-            elif route == '/api/profile':
-                path = local_file(data.get('video', ''))
-                with app.lock:
-                    if app.active or app.recording_busy:
-                        raise ValueError('任务运行中，请完成或取消后修改配置。')
-                    result = save_profile(path, float(data.get('time', 0)), data.get('rect', []), data.get('name', ''), .82,
-                                          profile_id=data.get('profile_id'), template_name=data.get('template_name', ''),
-                                          role=data.get('role', 'trigger'), event_type=data.get('event_type', 'kill'),
-                                          mask_mode=data.get('mask_mode', 'edges'), cutoff=data.get('cutoff', 180),
-                                          erase=data.get('erase', []), sample_threshold=data.get('sample_threshold'))
-                self.json(result)
-            elif route == '/api/template-preview':
-                path = local_file(data.get('video', ''))
-                template, mask, _, _ = prepare_template(path, float(data.get('time', 0)), data.get('rect', []),
-                                                        data.get('mask_mode', 'edges'), data.get('cutoff', 180), data.get('erase', []))
-                self.json({'image': 'data:image/png;base64,' + base64.b64encode(mask_preview(template, mask)).decode('ascii')})
-            elif route == '/api/template-update':
-                with app.lock:
-                    if app.active or app.recording_busy:
-                        raise ValueError('任务运行中，请完成或取消后修改配置。')
-                    self.json(update_template(data.get('profile'), data.get('template_id'), data.get('enabled'), data.get('threshold')))
-            elif route == '/api/demo':
-                self.json(app.start('demo'), 202)
-            elif route == '/api/generate':
-                data = app.with_default_preset(data)
-                validate(data)
-                self.json(app.start('generate', data), 202)
-            elif route == '/api/test-profile':
-                validate_profile_test(data)
-                self.json(app.start('profile_test', data), 202)
             elif route == '/api/cancel':
                 app.cancel(data.get('id'))
                 self.json({'ok': True})
-            elif route == '/api/pick':
-                folder = ROOT / 'work' / 'pickers'
-                folder.mkdir(parents=True, exist_ok=True)
-                result_path = folder / f'{uuid.uuid4().hex}.json'
-                try:
-                    run(worker_command('picker', 'music' if data.get('kind') == 'music' else 'video', '--result', result_path), timeout=180)
-                    self.json(json.loads(result_path.read_text(encoding='utf-8')))
-                finally:
-                    result_path.unlink(missing_ok=True)
             elif route == '/api/open-logs':
                 path = logs.store().directory
                 path.mkdir(parents=True, exist_ok=True)
@@ -528,7 +418,7 @@ def handler_for(app):
                     logs.failure('runtime', 'open_logs_failed', exc)
                 self.json({'path': str(path), 'opened': opened})
             elif route == '/api/open-output':
-                path = ROOT / 'outputs'
+                path = app.root / 'outputs'
                 path.mkdir(parents=True, exist_ok=True)
                 if os.name == 'nt':
                     os.startfile(path)

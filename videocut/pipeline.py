@@ -10,12 +10,11 @@ from pathlib import Path
 from . import logs
 from .audio import mix_and_mux, prepare_audio, validate_modes, validate_tracks
 from .detect import AUTO_PROFILE_ID, detect_events, get_profile, select_events
-from .edit import music_peaks, plan_clips, plan_collection, unique_effect_events, write_impacts
+from .edit import music_peaks, plan_clips, unique_effect_events, write_impacts
 from .media import ROOT, Cancelled, Context, ffmpeg_args, local_file, probe, run
 from .preferences import DEFAULT_EFFECT_PRESET, EFFECT_PRESETS, MOTION_BLUR_LEVELS
 from .review import review_exclusions, review_signature
 from .scan_cache import FullScanCache
-from .timeline import RecordingSource
 
 
 def finite_number(spec, key, default, low, high):
@@ -136,17 +135,8 @@ def render_clip(cfg, meta, clip, dest, encoder, ctx):
     run(args, ctx, 900)
 
 
-def detection_candidates(cfg, ctx, cache=None, *, recording_source=None):
+def detection_candidates(cfg, ctx, cache=None):
     """Reuse only a server-owned, complete scan of the exact source/configuration."""
-    if recording_source is not None:
-        if not isinstance(recording_source, RecordingSource):
-            raise ValueError('录制事件必须从服务端工程读取。')
-        recording_source.validate(cfg['video'])
-        events = recording_source.candidates()
-        ctx.update('读取录制事件标记', 47, f'已保存 {len(events)} 个候选事件')
-        ctx.record('recording_markers_reused', session_id=recording_source.session_id,
-                   project_revision=recording_source.project_revision, candidate_count=len(events))
-        return events
     if cache is None:
         return detect_events(cfg['video'], cfg['profile'], ctx, cfg['threshold'])
     signature = review_signature(cfg['video'], cfg['profile'], cfg['threshold'])
@@ -168,22 +158,10 @@ def detection_candidates(cfg, ctx, cache=None, *, recording_source=None):
     return events
 
 
-def generate(spec, ctx=None, ident=None, *, detection_cache=None, recording_source=None):
+def generate(spec, ctx=None, ident=None, *, detection_cache=None):
     ctx = ctx or Context()
     ident = ident or ctx.task_id or uuid.uuid4().hex
     ctx.task_id = ident
-    collection = False
-    if recording_source is not None:
-        if not isinstance(recording_source, RecordingSource):
-            raise ValueError('录制事件必须从服务端工程读取。')
-        recording_source.validate()
-        spec = {**spec, 'video': recording_source.video, 'profile': AUTO_PROFILE_ID}
-        spec.pop('review', None)
-        collection = recording_source.mode == 'collection'
-        if collection:
-            spec.pop('effect_preset', None)
-            spec.update(music='', target=90, strength=0, color_filter='original', motion_blur='off', game_volume=1,
-                        voice_mode='keep', music_voice_mode='keep')
     cfg = validate(spec)
     ctx.record('settings', settings=cfg)
     output = ROOT / 'outputs' / ident
@@ -219,28 +197,14 @@ def generate(spec, ctx=None, ident=None, *, detection_cache=None, recording_sour
         warnings.append('这是合成素材演示，检测结果不代表真实游戏准确率。')
     if meta['color_transfer'] in ('smpte2084', 'arib-std-b67'):
         raise ValueError('首版暂不处理 HDR 录像，请提供 SDR 素材后再试。')
-    candidates = detection_candidates(cfg, ctx, detection_cache, recording_source=recording_source)
-    if recording_source is not None:
-        selected = set(recording_source.selected_ids)
-        if not selected <= {event.get('event_id') for event in candidates}:
-            raise ValueError('工程包含已不存在的事件标记，请重新读取工程。')
-        for event in candidates:
-            event['included'] = event['event_id'] in selected and event.get('state') != 'rejected'
-            event['exclusion_reason'] = (None if event['included'] else
-                                         '识别候选已撤回' if event.get('state') == 'rejected' else '工程中未选中')
-        events = [event for event in candidates if event['included']]
-    else:
-        events = select_events(candidates, cfg['excluded_events'])
+    candidates = detection_candidates(cfg, ctx, detection_cache)
+    events = select_events(candidates, cfg['excluded_events'])
     (output / 'events.json').write_text(json.dumps(candidates, ensure_ascii=False, indent=2), encoding='utf-8')
     if not candidates:
-        if recording_source is not None:
-            raise ValueError('此录制没有事件标记。请先补充标记，或对识别缺口进行补扫。')
         if cfg['profile'].get('kind') == 'delta_auto':
             raise ValueError('没有找到候选事件。请在已知击倒 / 击败的时间附近扫描短片段检查；高级设置中仍可使用手动模板。')
         raise ValueError('没有找到候选事件。请确认检测配置匹配这份录像，或调整阈值；不会生成虚构高光。')
     if not events:
-        if recording_source is not None:
-            raise ValueError('尚未选中任何事件，请在录制工程中选择需要的片段。')
         raise ValueError('候选事件已全部被小兵规则或手动排除过滤，请测试并检查辅助标记。')
     filtered = len(candidates)-len(events)
     if filtered:
@@ -253,26 +217,20 @@ def generate(spec, ctx=None, ident=None, *, detection_cache=None, recording_sour
     beats = music_peaks(cfg['music'], cfg['music_start'], budget, ctx) if use_beats else []
     if use_beats and not beats:
         warnings.append('没有稳定的音乐瞬态，按镜头原有节奏剪辑。')
-    padding = ({'pre': recording_source.pre, 'post': recording_source.post}
-               if recording_source is not None else
-               {'pre': 3.2, 'post': .8} if cfg['profile'].get('kind') == 'demo' else {})
-    if collection:
-        clips = plan_collection(events, meta['duration'], **padding)
-    elif fast_finish:
+    padding = {'pre': 3.2, 'post': .8} if cfg['profile'].get('kind') == 'demo' else {}
+    if fast_finish:
         from .fight_story import plan_fast_finish
         clips = plan_fast_finish(events, meta['duration'], budget, **padding)
     elif story:
         from .fight_story import plan_fight_story
         clips = plan_fight_story(events, meta['duration'], budget, beats=beats, **padding)
     else:
-        clips = plan_clips(events, meta['duration'], budget, beats, keep_fights=recording_source is not None, **padding)
+        clips = plan_clips(events, meta['duration'], budget, beats, **padding)
     ctx.record('clips_planned', candidate_count=len(events), clip_count=len(clips), music_peak_count=len(beats), duration=sum(c['duration'] for c in clips))
     if not clips:
         raise ValueError('当前时长或音乐余量不足以容纳候选片段，请增加时长或提前音乐起点。' if use_beats else '当前时长不足以容纳候选片段，请增加目标时长。')
     duration = sum(c['duration'] for c in clips)
-    if collection:
-        cfg['target'] = duration
-    if not collection and not story and duration < cfg['target']*.75:
+    if not story and duration < cfg['target']*.75:
         warnings.append('有效候选素材不足以填满目标时长，已输出较短集锦。')
     if not meta['audio_tracks']:
         if cfg['music']:
@@ -314,16 +272,12 @@ def generate(spec, ctx=None, ident=None, *, detection_cache=None, recording_sour
     if abs(result_meta['duration']-duration) > .25 or result_meta['duration'] > cfg['target']+.15 or not result_meta['audio_tracks']:
         raise RuntimeError('输出时长或音轨校验失败，保留中间文件供排查。')
     ctx.check()
-    if recording_source is not None:
-        recording_source.validate(cfg['video'])
     partial.replace(final)
     manifest = {'id': ident, 'status': 'complete', 'demo': cfg['profile'].get('kind') == 'demo', 'output': str(final), 'duration': result_meta['duration'], 'target': cfg['target'], 'elapsed_seconds': round(time.perf_counter()-started, 2), 'encoder': encoder, 'events': events, 'clips': clips, 'music_peaks': beats, 'warnings': warnings, 'settings': {k: str(v) if isinstance(v, Path) else v for k, v in cfg.items()}, 'output_meta': result_meta}
     manifest['audio_processing'] = audio_report
     manifest['candidate_count'] = len(candidates)
     manifest['excluded_count'] = filtered
     manifest['selected_event_count'] = sum(len(c['events']) for c in clips)
-    if recording_source is not None:
-        manifest['recording'] = recording_source.manifest()
     (output / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
     ctx.update('已完成', 100)
     ctx.record('output_verified', output=str(final), output_meta=result_meta, warnings=warnings, elapsed_seconds=manifest['elapsed_seconds'])

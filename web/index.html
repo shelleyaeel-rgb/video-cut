@@ -27,7 +27,7 @@
       <div id="import-zone" class="import-zone">
         <span class="import-symbol" aria-hidden="true">＋</span>
         <strong>拖入视频或音乐</strong>
-        <div class="import-actions"><button id="add-video" disabled>导入视频</button><button id="add-audio" disabled>导入 BGM</button></div>
+        <div class="import-actions"><button id="add-video" disabled>导入视频</button><button id="add-audio" disabled>导入音频</button></div>
         <input id="video-files" type="file" accept=".mp4,.mkv,.mov,.m4v,.avi,.webm,.ts,.mts,.m2ts" multiple hidden>
         <input id="audio-files" type="file" accept=".wav,.mp3,.aac,.flac,.ogg,.m4a,.opus,.wma,.aif,.aiff,.mp4,.mkv,.mov,.m4v,.avi,.webm,.ts,.mts,.m2ts" multiple hidden>
       </div>
@@ -39,7 +39,7 @@
       <div class="monitor-stage" id="monitor-stage">
         <div class="screen" id="screen">
           <div id="live-layers"></div><video id="rendered" playsinline preload="metadata" hidden></video>
-          <div class="screen-empty" id="screen-empty"><span class="frame-symbol" aria-hidden="true"><i></i></span><span>导入视频后，在这里预览</span></div>
+          <div class="screen-empty" id="screen-empty"><span class="frame-symbol" aria-hidden="true"><i></i></span><span>添加视频或音频后，在这里预览</span></div>
         </div>
       </div>
       <div class="transport">
@@ -59,14 +59,15 @@
             <label>入点（秒）<input id="trim-start" type="number" min="0" step="any"></label>
             <label>出点（秒）<input id="trim-end" type="number" min="0" step="any"></label>
           </div>
+          <label class="setting">所在轨道<select id="clip-track"></select></label>
+          <label class="setting">播放速度<select id="speed"><option value=".25">0.25×</option><option value=".5">0.5×</option><option value=".75">0.75×</option><option value="1">1×</option><option value="1.1">1.1×</option><option value="1.15">1.15×</option><option value="1.2">1.2×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
           <div id="video-fields">
-            <label class="setting">播放速度<select id="speed"><option value=".25">0.25×</option><option value=".5">0.5×</option><option value=".75">0.75×</option><option value="1">1×</option><option value="1.1">1.1×</option><option value="1.15">1.15×</option><option value="1.2">1.2×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
             <label class="setting">动态模糊<input id="blur" type="checkbox" class="switch"></label>
             <label class="setting">模糊强度<select id="blur-strength"><option value="light">轻度</option><option value="normal">标准</option></select></label>
           </div>
-          <label id="offset-field" class="setting" hidden>轨道起点（秒）<input id="offset" type="number" min="0" step="any"></label>
-          <label class="setting"><span id="gain-label">原声音量</span><span class="gain"><input id="volume" aria-label="音量百分比" type="number" min="0" max="200" step="1"> %</span></label>
-          <p id="music-end-info" class="hint" hidden>BGM 播放到视频轨结尾。</p>
+          <label class="setting">轨道起点（秒）<input id="offset" type="number" min="0" step="any"></label>
+          <label id="gain-field" class="setting"><span id="gain-label">原声音量</span><span class="gain"><input id="volume" aria-label="音量百分比" type="number" min="0" max="200" step="1"> %</span></label>
+          <label id="music-end-option" class="setting" hidden>随视频结尾停止<input id="follow-video-end" type="checkbox" class="switch"></label>
         </div>
         <div class="project-fields">
           <h3>剪辑方案</h3>
@@ -94,18 +95,19 @@
         <button id="undo" title="撤销（Ctrl+Z）" aria-label="撤销" disabled>↶</button><button id="redo" title="重做（Ctrl+Shift+Z）" aria-label="重做" disabled>↷</button>
         <span class="tool-divider"></span>
         <button id="split" title="在播放头处分割（S）" disabled><span aria-hidden="true">✂</span> 分割</button>
+        <button id="detach-audio" title="将所选视频的原声移到独立音轨" disabled>分离音频</button>
         <button id="remove" title="移除选中的片段（Delete）" disabled>移除</button>
         <span class="tool-divider"></span>
         <button id="earlier" title="视频片段前移" aria-label="视频片段前移" disabled>←</button><button id="later" title="视频片段后移" aria-label="视频片段后移" disabled>→</button>
       </div>
+      <div class="tools track-tools"><button id="add-video-track" disabled>＋ 视频轨</button><button id="add-audio-track" disabled>＋ 音轨</button></div>
       <div class="zoom"><label for="zoom">缩放</label><input id="zoom" type="range" min="0" max="100" value="36"></div>
     </header>
     <div class="tracks-layout">
-      <div class="track-names"><div class="ruler-unit">秒</div><div class="track-name video-name"><b>V1</b> 视频</div><div class="track-name audio-name" id="audio-name"><b>A1</b> BGM</div></div>
+      <div class="track-names"><div class="ruler-unit">秒</div><div id="track-labels"></div></div>
       <div id="track-scroll" class="track-scroll"><div id="track-content" class="track-content">
         <div id="ruler" class="ruler" aria-label="时间标尺"></div>
-        <div id="video-lane" class="lane video-lane" aria-label="视频轨道"></div>
-        <div id="audio-lane" class="lane audio-lane" aria-label="BGM 轨道"></div>
+        <div id="lanes"></div>
         <div id="playhead" class="playhead" aria-hidden="true"></div>
       </div></div>
     </div>

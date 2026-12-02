@@ -64,7 +64,7 @@ class HttpTests(unittest.TestCase):
                 self.assertEqual(response.status, 404)
 
     def test_draft_render_download_and_range(self):
-        metadata = {'width': 320, 'height': 180, 'duration': 2, 'audio_tracks': []}
+        metadata = {'width': 320, 'height': 180, 'duration': 2, 'audio_tracks': [{'index': 1}]}
         query = urlencode({'name': '片段 1.mp4', 'type': 'video'})
         with patch('videocut.project_store.probe', return_value=metadata), patch('videocut.project_store.run'):
             with self.request('/api/assets?' + query, b'0123456789') as response:
@@ -84,9 +84,27 @@ class HttpTests(unittest.TestCase):
         with self.request('/api/project') as response:
             self.assertEqual(json.load(response), {'timeline': timeline, 'assets': [asset]})
 
+        with patch('videocut.project_store.probe', return_value=metadata), patch('videocut.project_store.run'):
+            with self.request('/api/assets?name=overlay.mp4&type=video', b'overlay') as response:
+                overlay = json.load(response)
+        self.assertTrue(overlay['has_audio'])
+        timeline.update(video_tracks=2, audio_tracks=3)
+        timeline['clips'].append({'asset_id': overlay['id'], 'track': 1, 'offset': .5, 'speed': 1.5,
+                                  'start': .2, 'end': 1.7, 'audio_detached': True})
+        timeline['music'].append({'asset_id': overlay['id'], 'track': 2, 'offset': .3, 'speed': 1.5,
+                                  'start': .2, 'end': 1.7, 'volume': .6})
+        project = {'timeline': timeline, 'assets': [asset['id'], overlay['id']]}
+        with self.request('/api/project', project) as response:
+            self.assertEqual(response.status, 200)
+        with self.request('/api/project', {**project, 'assets': [asset['id']]}) as response:
+            self.assertEqual(response.status, 400)
+        with self.request('/api/project') as response:
+            self.assertEqual(json.load(response), {'timeline': timeline, 'assets': [asset, overlay]})
+
         def encode(spec, assets, destination, ctx, *, preview=False):
             self.assertEqual(spec, timeline)
             self.assertEqual(Path(assets[asset['id']]['path']).read_bytes(), b'0123456789')
+            self.assertEqual(Path(assets[overlay['id']]['path']).read_bytes(), b'overlay')
             destination.write_bytes(b'test mp4')
             return {'duration': 1.2}
 

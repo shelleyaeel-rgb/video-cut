@@ -15,7 +15,7 @@ from .montage import DEFAULT_PRESET, validate_timeline
 
 
 def empty_timeline():
-    return {'preset': DEFAULT_PRESET['id'], 'clips': [], 'music': [],
+    return {'preset': DEFAULT_PRESET['id'], 'video_tracks': 1, 'audio_tracks': 1, 'clips': [], 'music': [],
             'transition': DEFAULT_PRESET['transition'], 'fade_out': DEFAULT_PRESET['fade_out']}
 
 

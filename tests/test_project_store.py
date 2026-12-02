@@ -21,6 +21,7 @@ class ProjectStoreTests(unittest.TestCase):
     def test_new_drafts_get_default_preset_and_old_drafts_keep_their_edits(self):
         fresh = self.store.load()[1]
         self.assertEqual(fresh['preset'], 'default-v2')
+        self.assertEqual((fresh['video_tracks'], fresh['audio_tracks']), (1, 1))
         self.assertEqual(fresh['transition'], .4)
         self.assertEqual(fresh['fade_out'], .8)
         old = {'preset': 'default', 'clips': [], 'music': [], 'transition': 0}

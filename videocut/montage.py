@@ -39,14 +39,31 @@ class Music:
     end: float
     offset: float
     volume: float
+    speed: float
+    envelope: list
+
+
+@dataclass(frozen=True)
+class VideoRun:
+    """Consecutive clips on one track, with no gaps between them."""
+    position: int
+    clips: list[Clip]
+
+    @property
+    def frames(self):
+        return sum(clip.frames - clip.overlap for clip in self.clips)
 
 
 @dataclass(frozen=True)
 class Timeline:
-    clips: list[Clip]
+    runs: list[VideoRun]
     music: list[Music]
     frames: int
     fade_frames: int = 0
+
+    @property
+    def clips(self):
+        return [clip for run in self.runs for clip in run.clips]
 
 
 def _number(value, name, low=0, high=math.inf):
@@ -66,8 +83,8 @@ def _source(item, assets, kind):
     asset = assets[key]
     if kind == '视频' and not asset.get('width'):
         raise ValueError('视频轨道需要有画面的素材。')
-    if kind == '音乐' and not asset.get('audio_tracks'):
-        raise ValueError('音乐轨道需要有声音的素材。')
+    if kind == '音频' and not asset.get('audio_tracks'):
+        raise ValueError('音频轨道需要有声音的素材。')
     duration = asset['duration']
     start = _number(item.get('start', 0), '入点', high=duration)
     end = _number(item.get('end', duration), '出点', high=duration)
@@ -80,6 +97,28 @@ def _frames(seconds):
     return math.floor(seconds * FPS + .5)
 
 
+def _integer(value, name, low, high=math.inf):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f'{name}需要填写范围内的整数。')
+    return value
+
+
+def _envelope(item, duration):
+    points = item.get('envelope', [])
+    if not isinstance(points, list):
+        raise ValueError('音量曲线格式错误。')
+    envelope = []
+    for point in points:
+        if not isinstance(point, list) or len(point) != 2:
+            raise ValueError('音量曲线需要由时间和音量组成。')
+        time = _number(point[0], '音量曲线时间', high=duration)
+        gain = _number(point[1], '音量曲线增益', high=1)
+        if envelope and time <= envelope[-1][0]:
+            raise ValueError('音量曲线的时间点需要依次递增。')
+        envelope.append((time, gain))
+    return envelope
+
+
 def validate_timeline(timeline, assets, *, allow_empty=False):
     if not isinstance(timeline, dict):
         raise ValueError('时间线格式错误。')
@@ -87,8 +126,11 @@ def validate_timeline(timeline, assets, *, allow_empty=False):
     music_rows = timeline.get('music', [])
     if not isinstance(rows, list) or not isinstance(music_rows, list):
         raise ValueError('视频和音乐轨道都需要使用片段列表。')
-    if not rows and not allow_empty:
-        raise ValueError('请先添加至少一个视频片段。')
+    multitrack = 'video_tracks' in timeline or 'audio_tracks' in timeline
+    video_count = _integer(timeline.get('video_tracks', 1), '视频轨道数', 1)
+    audio_count = _integer(timeline.get('audio_tracks', 1), '音频轨道数', 1)
+    if not allow_empty and not rows and not (multitrack and music_rows):
+        raise ValueError('请先添加片段。' if multitrack else '请先添加至少一个视频片段。')
     preset = timeline.get('preset')
     current = preset == DEFAULT_PRESET['id']
     # Older saved edits used the stronger three-frame blend. Omitted speeds
@@ -98,12 +140,16 @@ def validate_timeline(timeline, assets, *, allow_empty=False):
     fade_out = _number(timeline.get('fade_out', DEFAULT_PRESET['fade_out'] if current else 0),
                        '片尾淡黑时长', high=2)
     transition = _number(timeline.get('transition', DEFAULT_PRESET['transition']), '转场时长', high=2)
-    clips = []
-    total = 0
+    tracks = {}
+    ends = {}
     for item in rows:
         asset, start, end = _source(item, assets, '视频')
+        track = _integer(item.get('track', 0), '视频轨号', 0, video_count - 1)
         speed = _number(item.get('speed', clip_speed), '播放速度', .25, 2)
         volume = _number(item.get('volume', DEFAULT_PRESET['video_volume']), '原声音量', high=2)
+        detached = item.get('audio_detached', False)
+        if not isinstance(detached, bool):
+            raise ValueError('原声分离状态无效。')
         blur = item.get('blur', DEFAULT_PRESET['blur'])
         if not isinstance(blur, bool):
             raise ValueError('动态模糊需要选择开启或关闭。')
@@ -112,18 +158,46 @@ def validate_timeline(timeline, assets, *, allow_empty=False):
             raise ValueError('动态模糊强度需要选择轻微或标准。')
         frames = max(1, _frames((end - start) / speed))
         incoming = _number(item.get('transition_in', transition), '转场时长', high=2)
-        overlap = min(_frames(incoming), clips[-1].frames // 2, frames // 2) if clips else 0
-        clips.append(Clip(asset, start, end, speed, blur, volume, frames, overlap, strength))
-        total += frames - overlap
+        runs = tracks.setdefault(track, [])
+        cursor = ends.get(track, 0)
+        if 'offset' in item:
+            position = max(cursor, _frames(_number(item['offset'], '视频在时间线上的位置')))
+            overlap = 0
+        else:
+            overlap = min(_frames(incoming), runs[-1].clips[-1].frames // 2, frames // 2) if runs else 0
+            position = cursor - overlap
+        if not runs or position > cursor:
+            runs.append(VideoRun(position, []))
+        runs[-1].clips.append(Clip(asset, start, end, speed, blur, 0 if detached else volume,
+                                   frames, overlap, strength))
+        ends[track] = position + frames
 
+    total = max(ends.values(), default=0)
+    video_end = total / FPS
     music = []
     for item in music_rows:
-        asset, start, end = _source(item, assets, '音乐')
-        offset = _number(item.get('offset', 0), '音乐在时间线上的位置')
-        volume = _number(item.get('volume', DEFAULT_PRESET['music_volume']), '音乐音量', high=2)
-        music.append(Music(asset, start, end, offset, volume))
+        asset, start, end = _source(item, assets, '音频')
+        _integer(item.get('track', 0), '音频轨号', 0, audio_count - 1)
+        offset = _number(item.get('offset', 0), '音频在时间线上的位置')
+        volume = _number(item.get('volume', DEFAULT_PRESET['music_volume']), '音频音量', high=2)
+        speed = _number(item.get('speed', 1), '播放速度', .25, 2)
+        envelope = _envelope(item, asset['duration'])
+        follow_video = item.get('follow_video_end', False)
+        if not isinstance(follow_video, bool):
+            raise ValueError('音频是否跟随视频结尾需要选择开启或关闭。')
+        if follow_video:
+            # Migrated BGM keeps its original trim in the draft. Resolve its
+            # audible part against today's last picture, including speed/offset.
+            if offset >= video_end:
+                continue
+            end = min(end, start + (video_end - offset) * speed)
+        elif multitrack:
+            total = max(total, _frames(offset) + 1, _frames(offset + (end - start) / speed))
+        music.append(Music(asset, start, end, offset, volume, speed, envelope))
+    if not total and not allow_empty:
+        raise ValueError('请添加视频，或在音频属性中取消勾选“随视频结尾停止”。')
     fade_frames = min(total, max(1, _frames(fade_out))) if fade_out else 0
-    return Timeline(clips, music, total, fade_frames)
+    return Timeline([run for track in sorted(tracks) for run in tracks[track]], music, total, fade_frames)
 
 
 def _canvas(asset, preview):
@@ -150,6 +224,26 @@ def _input(args, source, duration):
     args.extend(['-i', source.asset['path']])
 
 
+def _tempo(speed):
+    if speed < .5:
+        return f',atempo=0.5,atempo={speed * 2}'
+    return f',atempo={speed}' if speed != 1 else ''
+
+
+def _gain_filter(music):
+    if not music.envelope:
+        return ''
+    # Express the source-time envelope in this trim's playback time. Cropping
+    # or splitting an audio clip can leave its fade points outside the trim.
+    points = [((time - music.start) / music.speed, gain) for time, gain in music.envelope]
+    expression = str(points[0][1])
+    for (begin, first), (end, last) in zip(points, points[1:]):
+        if last != first:
+            # A sum of clamped ramps holds the first/last gain outside their range.
+            expression += f'+({last-first})*clip((t-({begin}))/{end-begin},0,1)'
+    return f",aeval=exprs='val(ch)*({expression})':channel_layout=stereo"
+
+
 def _clip_filters(clip, index, width, height):
     # tpad holds the last frame through frame rounding and variable-rate gaps.
     # fps fixes the time base for both sides of each dissolve.
@@ -172,25 +266,19 @@ def _clip_filters(clip, index, width, height):
     if clip.asset.get('audio_tracks') and clip.volume:
         sound = (f'[{index}:a:0]aresample={SAMPLE_RATE}:async=1:first_pts=0,'
                  f'atrim=end={source_length},aformat=channel_layouts=stereo')
-        # FFmpeg's atempo accepts rates starting at one half.
-        if clip.speed < .5:
-            sound += f',atempo=0.5,atempo={clip.speed * 2}'
-        elif clip.speed != 1:
-            sound += f',atempo={clip.speed}'
-        sound += f',volume={clip.volume},apad'
+        sound += _tempo(clip.speed) + f',volume={clip.volume},apad'
     else:
         sound = f'anullsrc=r={SAMPLE_RATE}:cl=stereo'
     return [f'[{index}:V:0]' + ','.join(picture) + f'[v{index}]',
             f'{sound},atrim=end_sample={samples},asetpts=N/SR/TB[a{index}]']
 
 
-def _build_graph(plan, width, height):
-    args, filters = ffmpeg_args(), []
-    video, audio, cursor = 'v0', 'a0', 0
-    for i, clip in enumerate(plan.clips):
+def _join_run(run, first, args, filters, width, height):
+    video, audio, cursor = f'v{first}', f'a{first}', 0
+    for i, clip in enumerate(run.clips, first):
         _input(args, clip, clip.end - clip.start)
         filters.extend(_clip_filters(clip, i, width, height))
-        if i:
+        if i != first:
             next_v, next_a = f'joinv{i}', f'joina{i}'
             if clip.overlap:
                 dissolve = _seconds(clip.overlap / FPS)
@@ -205,6 +293,35 @@ def _build_graph(plan, width, height):
             filters.append(f'[{audio}][a{i}]{audio_join}[{next_a}]')
             video, audio = next_v, next_a
         cursor += clip.frames - clip.overlap
+    return video, audio
+
+
+def _build_graph(plan, width, height):
+    args, filters = ffmpeg_args(), []
+    contiguous = (len(plan.runs) == 1 and plan.runs[0].position == 0
+                  and plan.runs[0].frames == plan.frames)
+    video = 'canvas'
+    sound_inputs = []
+    if not contiguous:
+        filters.extend([f'color=c=black:s={width}x{height}:r={FPS},trim=end_frame={plan.frames}[canvas]',
+                        f'anullsrc=r={SAMPLE_RATE}:cl=stereo,atrim=end_sample={plan.frames*SAMPLES_PER_FRAME}[silence]'])
+        sound_inputs.append('[silence]')
+    index = 0
+    for run in plan.runs:
+        picture, sound = _join_run(run, index, args, filters, width, height)
+        if contiguous:
+            video = picture
+        else:
+            start = run.position
+            filters.append(f'[{picture}]settb=1/{FPS},setpts=N+{start}[placed{index}]')
+            filters.append(f"[{video}][placed{index}]overlay=eof_action=pass:repeatlast=0:"
+                           f"enable='between(n,{start},{start+run.frames-1})'[layer{index}]")
+            video = f'layer{index}'
+            if start:
+                filters.append(f'[{sound}]adelay={start*SAMPLES_PER_FRAME}S:all=1[placedAudio{index}]')
+                sound = f'placedAudio{index}'
+        sound_inputs.append(f'[{sound}]')
+        index += len(run.clips)
 
     if plan.fade_frames:
         start = plan.frames - plan.fade_frames
@@ -216,19 +333,20 @@ def _build_graph(plan, width, height):
         filters.append(f'[{video}]{fade}[ending]')
         video = 'ending'
 
-    sound_inputs = [f'[{audio}]']
     for music in plan.music:
         available = plan.frames / FPS - music.offset
         if available <= 0 or not music.volume:
             continue
-        index = len(plan.clips) + len(sound_inputs) - 1
-        length = min(available, music.end - music.start)
-        _input(args, music, length)
+        length = min(available, (music.end - music.start) / music.speed)
+        _input(args, music, min(music.end - music.start, length * music.speed))
         delay = round(music.offset * SAMPLE_RATE)
         filters.append(f'[{index}:a:0]aresample={SAMPLE_RATE}:async=1:first_pts=0,'
-                       f'aformat=channel_layouts=stereo,atrim=duration={_seconds(length)},'
+                       f'aformat=channel_layouts=stereo{_tempo(music.speed)}{_gain_filter(music)},'
+                       f'atrim=duration={_seconds(length)},'
                        f'volume={music.volume},adelay={delay}S:all=1[m{index}]')
         sound_inputs.append(f'[m{index}]')
+        index += 1
+    audio = sound_inputs[0][1:-1]
     if len(sound_inputs) > 1:
         filters.append(''.join(sound_inputs) +
                        f'amix=inputs={len(sound_inputs)}:normalize=0:duration=first[mix]')
@@ -237,28 +355,40 @@ def _build_graph(plan, width, height):
 
 
 def _render_passes(plan, folder, width, height):
-    # Decoder buffers for full-resolution sources can each occupy hundreds of
-    # MB. Join bounded groups losslessly, carrying each group's incoming fade
-    # into the next pass so a boundary between groups edits exactly like any other.
     passes = []
-    clips = plan.clips
-    while len(clips) > VIDEO_INPUTS_PER_PASS:
-        grouped = []
-        for start in range(0, len(clips), VIDEO_INPUTS_PER_PASS):
-            batch = clips[start:start + VIDEO_INPUTS_PER_PASS]
-            if len(batch) == 1:
-                grouped.append(batch[0])
-                continue
-            incoming = batch[0].overlap
-            batch[0] = replace(batch[0], overlap=0)
-            frames = sum(c.frames - c.overlap for c in batch)
-            path = folder / f'group-{len(passes)}.nut'
-            passes.append((Timeline(batch, [], frames), path))
-            duration = frames / FPS
-            asset = {'path': path, 'width': width, 'height': height, 'audio_tracks': [{}]}
-            grouped.append(Clip(asset, 0, duration, 1, False, 1, frames, incoming))
-        clips = grouped
-    passes.append((replace(plan, clips=clips), folder / 'render.mp4'))
+
+    def intermediate(runs, frames, overlap=0):
+        path = folder / f'group-{len(passes)}.nut'
+        passes.append((Timeline(runs, [], frames), path))
+        asset = {'path': path, 'width': width, 'height': height, 'audio_tracks': [{}]}
+        return Clip(asset, 0, frames / FPS, 1, False, 1, frames, overlap)
+
+    def join_batch(clips):
+        if len(clips) == 1:
+            return clips[0]
+        # The incoming dissolve belongs to the join in the *next* pass.
+        overlap = clips[0].overlap
+        run = VideoRun(0, [replace(clips[0], overlap=0), *clips[1:]])
+        return intermediate([run], run.frames, overlap)
+
+    # Bound the number of simultaneous full-size video decoders. First reduce
+    # long continuous runs losslessly without changing their dissolve boundaries.
+    limit = VIDEO_INPUTS_PER_PASS
+    runs = []
+    for run in plan.runs:
+        clips = run.clips
+        while len(clips) > limit:
+            clips = [join_batch(clips[i:i+limit]) for i in range(0, len(clips), limit)]
+        runs.append(VideoRun(run.position, clips))
+    if sum(len(run.clips) for run in runs) > limit:
+        runs = [VideoRun(run.position, [join_batch(run.clips)]) for run in runs]
+    # Only bake the bottom layers onto black. Gaps in all later layers must
+    # continue revealing the composite underneath until the final overlay.
+    while len(runs) > limit:
+        batch = runs[:limit]
+        frames = max(run.position + run.frames for run in batch)
+        runs = [VideoRun(0, [intermediate(batch, frames)]), *runs[limit:]]
+    passes.append((replace(plan, runs=runs), folder / 'render.mp4'))
     return passes
 
 
@@ -281,7 +411,8 @@ def render_timeline(timeline, assets, output_path, ctx=None, *, preview=False):
     plan = validate_timeline(timeline, assets)
     ctx = ctx or Context()
     ctx.check()
-    width, height = _canvas(plan.clips[0].asset, preview)
+    width, height = (_canvas(plan.runs[0].clips[0].asset, preview) if plan.runs else
+                     ((854, 480) if preview else (1280, 720)))
     duration = plan.frames / FPS
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)

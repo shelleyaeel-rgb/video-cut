@@ -66,9 +66,100 @@ class TimelineValidationTests(unittest.TestCase):
             with self.subTest(fade=fade), self.assertRaises(ValueError):
                 validate_timeline({'fade_out': fade}, self.assets, allow_empty=True)
 
+    def test_tracks_keep_independent_positions_and_frame_rounded_audio_length(self):
+        draft = {'video_tracks': 2, 'audio_tracks': 2, 'clips': [
+            {'asset_id': 'v', 'track': 1, 'offset': .5},
+            {'asset_id': 'v', 'end': 1},
+            {'asset_id': 'v', 'track': 1, 'end': 1, 'audio_detached': True},
+            {'asset_id': 'v', 'end': .5, 'offset': .1}], 'music': [
+            {'asset_id': 'v', 'track': 1, 'offset': 3.5, 'end': 1, 'speed': 1.15}]}
+        plan = validate_timeline(draft, self.assets)
+        self.assertEqual([(run.position, run.frames) for run in plan.runs], [(0, 45), (15, 78)])
+        self.assertEqual(plan.runs[1].clips[1].volume, 0)
+        self.assertEqual(plan.frames, 105 + 26)
+        for field, value in [('video_tracks', -1), ('audio_tracks', True), ('video_tracks', 1)]:
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                validate_timeline(dict(draft, **{field: value}), self.assets)
+        for change in [{'speed': 0}, {'track': -1}, {'track': 2}, {'follow_video_end': 1},
+                       {'envelope': [[0, 2]]}, {'envelope': [[1, .5], [.5, 1]]}]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate_timeline(dict(draft, music=[{'asset_id': 'm', **change}]), self.assets)
+
+    def test_migrated_music_follows_the_current_video_end(self):
+        music = {'asset_id': 'm', 'offset': .25, 'start': .5, 'speed': .5, 'follow_video_end': True}
+        draft = {'audio_tracks': 1, 'clips': [{'asset_id': 'v', 'end': 1}], 'music': [music]}
+        plan = validate_timeline(draft, self.assets)
+        self.assertEqual((plan.frames, plan.music[0].end), (30, .875))
+        draft['clips'][0]['end'] = 2
+        plan = validate_timeline(draft, self.assets)
+        self.assertEqual((plan.frames, plan.music[0].end), (60, 1.375))
+        draft['clips'] = []
+        self.assertEqual(validate_timeline(draft, self.assets, allow_empty=True).frames, 0)
+        with self.assertRaisesRegex(ValueError, '添加视频.*随视频结尾停止'):
+            validate_timeline(draft, self.assets)
+
 
 @unittest.skipUnless(os.environ.get('VIDEOCUT_INTEGRATION') == '1', 'Enable real FFmpeg tests')
 class MontageRenderTests(unittest.TestCase):
+    def test_overlays_reveal_lower_picture_and_mix_attached_and_detached_audio(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            assets = {}
+            for color, frequency in [('red', 330), ('blue', 770)]:
+                path = folder / f'{color}.mkv'
+                run(ffmpeg_args() + ['-f', 'lavfi', '-i', f'color={color}:s=96x64:r=30:d=2',
+                                     '-f', 'lavfi', '-i', f'sine=frequency={frequency}:duration=2',
+                                     '-c:v', 'ffv1', '-c:a', 'pcm_s16le', path])
+                assets[color] = dict(probe(path), path=path)
+            timeline = {'video_tracks': 2, 'audio_tracks': 2, 'clips': [
+                {'asset_id': 'red', 'end': 1.2, 'offset': .2},
+                {'asset_id': 'blue', 'track': 1, 'end': .4, 'offset': .4, 'audio_detached': True},
+                {'asset_id': 'blue', 'track': 1, 'end': .2, 'offset': 1}], 'music': [
+                {'asset_id': 'blue', 'start': .25, 'end': .75, 'speed': .5, 'offset': 1.5,
+                 'volume': 1, 'envelope': [[.1, 0], [.45, 0], [.55, 1]]},
+                {'asset_id': 'red', 'track': 1, 'end': .45, 'offset': 2, 'volume': 1},
+                {'asset_id': 'blue', 'offset': 1.2, 'volume': 1, 'follow_video_end': True}]}
+            movie = folder / 'layers.mp4'
+            # Exercise gaps and visibility both directly and across an intermediate pass.
+            for limit in (8, 2):
+                with self.subTest(limit=limit), patch('videocut.montage.VIDEO_INPUTS_PER_PASS', limit):
+                    result = render_timeline(timeline, assets, movie)
+                    self.assertEqual(result['duration'], 2.5)
+                    pixels = run(ffmpeg_args() + ['-i', movie, '-an', '-vf', 'scale=2:2',
+                                                  '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'])
+                    self.assertEqual(len(pixels), 75 * 12)
+                    for frame in [0, 5, 42, 74]:
+                        self.assertLess(max(pixels[frame*12:frame*12+3]), 8)
+                    for frame in [6, 11, 24, 29, 36, 41]:
+                        self.assertGreater(pixels[frame*12], 220)
+                    for frame in [12, 23, 30, 35]:
+                        self.assertGreater(pixels[frame*12+2], 220)
+                    samples = array('f', run(ffmpeg_args() + ['-i', movie, '-vn', '-ar', '8000',
+                                                              '-ac', '1', '-f', 'f32le', '-']))
+
+                    def tone(start, frequency):
+                        # Magnitude at one source frequency in an 80 ms window.
+                        segment = samples[round(start * 8000):round((start + .08) * 8000)]
+                        phase = 2 * math.pi * frequency / 8000
+                        x = sum(v * math.cos(i * phase) for i, v in enumerate(segment))
+                        y = sum(v * math.sin(i * phase) for i, v in enumerate(segment))
+                        return math.hypot(x, y) / len(segment)
+
+                    self.assertGreater(tone(.5, 330), .025)    # Covered lower video's sound.
+                    self.assertLess(tone(.5, 770), .002)       # No duplicate from detached video.
+                    self.assertGreater(tone(1.05, 770), .025)  # Attached top video's own sound.
+                    self.assertGreater(tone(1.26, 770), .025)  # Legacy BGM under the last picture.
+                    self.assertLess(tone(1.65, 770), .002)     # BGM stops; independent fade is still zero.
+                    self.assertGreater(tone(2.25, 330), .025)  # Both audio tracks play together.
+                    self.assertGreater(tone(2.25, 770), .025)
+
+            render_timeline(dict(timeline, clips=[]), assets, movie, preview=True)
+            self.assertAlmostEqual(probe(movie)['duration'], 2.5, delta=.002)
+            frame = run(ffmpeg_args() + ['-ss', '2.25', '-i', movie, '-an', '-frames:v', '1',
+                                         '-vf', 'scale=2:2', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'])
+            self.assertEqual(len(frame), 12)
+            self.assertLess(max(frame), 3)
+
     def test_last_decoded_frame_is_fully_black_after_detailed_footage(self):
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)

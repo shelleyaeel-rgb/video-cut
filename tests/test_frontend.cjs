@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {videoLayout, musicLayout, splitItem, emptyTimeline, restoreTimeline, newItem,
-  pictureOpacity, applyDefaultEffects, clock} = require('../web/app.js');
+  pictureOpacity, previewSources, detachAudio, dropOnTrack, applyDefaultEffects, clock} = require('../web/app.js');
 
 const project = (clips = [], music = []) => ({clips, music, transition: 0.4});
 const clip = (end, extra = {}) => ({asset_id: 'v', start: 0, end, speed: 1, blur: true, blur_strength: 'normal', volume: 1, ...extra});
@@ -14,7 +14,7 @@ const assets = new Map([['v', {id: 'v', kind: 'video', duration: 9}], ['a', {id:
 
 test('new drafts and imported video and music take independent editable values from the supplied preset', () => {
   const timeline = emptyTimeline(preset);
-  assert.deepEqual(timeline, {preset: 'default-v2', transition: 0.8, fade_out: 1.5, clips: [], music: []});
+  assert.deepEqual(timeline, {preset: 'default-v2', transition: 0.8, fade_out: 1.5, video_tracks: 1, audio_tracks: 1, clips: [], music: []});
   assert.deepEqual(newItem(assets.get('v'), timeline, preset), clip(9, {speed: 0.5, blur: false, blur_strength: 'light', volume: 0.65}));
   const audio = {id: 'a', kind: 'audio', duration: 6};
   timeline.music.push(newItem(audio, timeline, preset));
@@ -141,4 +141,127 @@ test('fractional and long durations display consistently at minute boundaries', 
   assert.equal(clock(59.999), '01:00.00');
   assert.equal(clock(100 * 60.0 + 0.25), '100:00.25');
   assert.equal(videoLayout(project()).duration, 0);
+});
+
+test('dropping before a positioned video keeps its start for the whole inserted group', () => {
+  const moved = clip(2), imported = clip(2), anchor = clip(2, {offset: 10, track: 1});
+  const timeline = {...project([moved, anchor]), video_tracks: 2, audio_tracks: 1};
+  assert.equal(dropOnTrack(timeline, 'clips', moved, 1, 10.2, 0.2), 0);
+  assert.equal(dropOnTrack(timeline, 'clips', imported, 1, 10.2, 0, moved), 1);
+  const entries = videoLayout(timeline).entries;
+  assert.deepEqual(entries.map(e => e.item), [moved, imported, anchor]);
+  assert.deepEqual(entries.map(e => [e.start, e.overlap]), [[10, 0], [11.6, 0.4], [13.2, 0.4]]);
+
+  const nextAnchor = clip(2, {track: 1, offset: 20}), after = clip(1);
+  timeline.clips.push(nextAnchor);
+  dropOnTrack(timeline, 'clips', after, 1, 15);
+  assert.deepEqual(videoLayout(timeline).entries.map(e => e.start), [10, 11.6, 13.2, 14.8, 20]);
+  assert.equal(nextAnchor.offset, 20);
+});
+
+test('dropping in a gap leaves later anchors in place and multiple imports stay in order', () => {
+  const later = clip(1, {offset: 10}), first = clip(2), next = clip(2);
+  const timeline = project([later]); // Existing single-track drafts also support positioned clips.
+  dropOnTrack(timeline, 'clips', first, 0, 4.21);
+  dropOnTrack(timeline, 'clips', next, 0, 4.21, 0, first);
+  assert.deepEqual(videoLayout(timeline).entries.map(e => e.start), [4.2, 5.8, 10]);
+  assert.equal(later.offset, 10);
+
+  timeline.audio_tracks = 2;
+  const firstAudio = {start: 1, end: 5, speed: 2, volume: 1}, nextAudio = {start: 0, end: 2, volume: 1};
+  dropOnTrack(timeline, 'music', firstAudio, 1, 5);
+  dropOnTrack(timeline, 'music', nextAudio, 1, 5, 0, firstAudio);
+  assert.deepEqual(timeline.music.map(item => [item.track, item.offset]), [[1, 5], [1, 7]]);
+});
+
+test('video tracks have independent cuts and dissolves, and a timed clip stays put when split', () => {
+  const timeline = {...project([clip(2), clip(3, {track: 1, offset: 2}), clip(2)]), video_tracks: 2, audio_tracks: 1};
+  const {entries} = videoLayout(timeline);
+  assert.deepEqual(entries.map(e => [e.track, e.start, e.end, e.overlap]), [[0, 0, 2, 0], [1, 2, 5, 0], [0, 1.6, 3.6, 0.4]]);
+  assert.equal(splitItem(timeline, 'clips', 0, 1.9), false);
+  assert.equal(splitItem(timeline, 'clips', 1, 3), true);
+  assert.deepEqual(videoLayout(timeline).entries.map(e => [e.start, e.end]), [[0, 2], [2, 3], [3, 5], [1.6, 3.6]]);
+});
+
+test('separating a trimmed speed-adjusted clip preserves the mix and creates only one independent audio item', () => {
+  const score = {asset_id: 'a', start: 0, end: 8, offset: 0, volume: 0.2};
+  const original = clip(6, {start: 2, speed: 2, volume: 0.7});
+  const timeline = {...project([clip(3), original, clip(2)], [score]), video_tracks: 1, audio_tracks: 1};
+  const {entries, duration} = videoLayout(timeline);
+  const start = entries[1].start, sampleTimes = [start, start + 0.2, start + 1, start + 1.8];
+  const gain = time => previewSources(videoLayout(timeline).entries, musicLayout(timeline.music).entries, time)
+    .reduce((mix, source) => mix + source.gain, 0);
+  const before = sampleTimes.map(gain);
+  const index = detachAudio(timeline, 1);
+  assert.equal(index, 1);
+  assert.equal(detachAudio(timeline, 1), null);
+  assert.equal(timeline.music.length, 2);
+  assert.equal(timeline.audio_tracks, 2);
+  assert.equal(original.audio_detached, true);
+  const audio = timeline.music[index];
+  assert.deepEqual([audio.track, audio.start, audio.end, audio.offset, audio.speed, audio.volume], [1, 2, 6, start, 2, 0.7]);
+  sampleTimes.forEach((time, i) => assert.ok(Math.abs(gain(time) - before[i]) < 1e-10));
+  assert.equal(videoLayout(timeline).duration, duration);
+  audio.offset = 8;
+  assert.equal(splitItem(timeline, 'music', index, 8.5), true);
+  assert.equal(timeline.music[index + 1].start, 3);
+  assert.equal(timeline.music[index + 1].offset, 8.5);
+  assert.equal(videoLayout(timeline).duration, 10);
+  assert.equal(original.start, 2);
+  assert.equal(videoLayout(timeline).entries[1].start, start);
+});
+
+test('audio tails extend new drafts, legacy music stays capped, and fractional-speed detach preserves the final frame', () => {
+  const music = [{asset_id: 'a', start: 0, end: 1, speed: 0.5, offset: 3, volume: 1, track: 0}];
+  assert.equal(videoLayout(project([clip(1)], music)).duration, 1);
+  assert.equal(videoLayout({...emptyTimeline(preset), music}).duration, 5);
+  const timeline = {...emptyTimeline(preset), clips: [clip(1, {speed: 1.15})]};
+  const original = videoLayout(timeline).duration;
+  detachAudio(timeline, 0);
+  assert.equal(videoLayout(timeline).duration, original);
+});
+
+test('separating legacy video leaves a long backing track capped even after new audio extends the project', () => {
+  const bgm = {asset_id: 'a', start: 0, end: 60, offset: 0, volume: 0.35};
+  const timeline = project([clip(2)], [bgm]);
+  const index = detachAudio(timeline, 0);
+  assert.equal(videoLayout(timeline).duration, 2);
+  assert.equal(bgm.follow_video_end, true);
+  timeline.music[index].offset = 3;
+  const layout = videoLayout(timeline);
+  const music = musicLayout(timeline.music, layout.pictureDuration);
+  assert.equal(layout.duration, 5);
+  assert.equal(bgm.end, 60);
+  assert.deepEqual(previewSources(layout.entries, music.entries, 3.5).map(s => s.item), [timeline.music[index]]);
+  bgm.follow_video_end = false;
+  assert.equal(videoLayout(timeline).duration, 60);
+});
+
+test('a dissolve on the upper video track preserves lower-track sound and follows picture priority', () => {
+  const first = clip(3);
+  const incoming = clip(4, {volume: 0.8, speed: 0.5, start: 1});
+  const base = clip(8, {volume: 0.6});
+  const upper = {item: first, track: 1, start: 0, end: 3, overlap: 0};
+  const lower = {item: base, track: 0, start: 0, end: 8, overlap: 0};
+  const next = {item: incoming, track: 1, start: 2, end: 8, overlap: 1};
+  const state = previewSources([upper, lower, next], [], 2.5);
+  assert.deepEqual(state.map(source => [source.item, source.layer, source.opacity, source.gain, source.sourceTime]),
+    [[base, 0, 1, 0.6, 2.5], [first, 1, 1, 0.5, 2.5], [incoming, 2, 0.5, 0.4, 1.25]]);
+  assert.deepEqual(previewSources([upper, lower, next], [], 3).map(source => source.item), [base, incoming]);
+});
+
+test('detached audio stays in sync at the clip speed and plays alongside music across a picture gap', () => {
+  const picture = clip(5, {start: 1, speed: 2, audio_detached: true});
+  const detached = {asset_id: 'v', start: 1, end: 5, speed: 2, volume: 0.8, envelope: [[1, 0], [3, 1]]};
+  const bgm = {asset_id: 'a', start: 0, end: 6, volume: 0.4};
+  const video = [{item: picture, track: 0, start: 0, end: 2, overlap: 0}];
+  const sound = [{item: detached, track: 1, start: 0, end: 2}, {item: bgm, track: 0, start: 0, end: 6}];
+  const concurrent = previewSources(video, sound, 0.5);
+  assert.deepEqual(concurrent.map(source => [source.sourceTime, source.speed, source.gain]),
+    [[2, 2, 0], [2, 2, 0.4], [0.5, 1, 0.4]]);
+  sound[0] = {...sound[0], start: 2, end: 4};
+  const gap = previewSources(video, sound, 3.5);
+  assert.deepEqual(gap.map(source => [source.video, source.item, source.sourceTime, source.gain]),
+    [[false, detached, 4, 0.8], [false, bgm, 3.5, 0.4]]);
+  assert.equal(previewSources(video, sound, 4).length, 1);
 });

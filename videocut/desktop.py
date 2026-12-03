@@ -54,6 +54,8 @@ def message(text):
 def _self_test():
     """Check the packaged interface and decode a montage made from generated media."""
     import urllib.request
+    import cv2
+    import numpy as np
     from . import __version__, logs
     from .media import ffmpeg_args, probe, run, tool_path
     from .montage import render_timeline
@@ -62,6 +64,7 @@ def _self_test():
     from .server import App, LocalHTTPServer, handler_for
 
     report = {'version': __version__, 'data_dir': str(DATA_ROOT), 'resources': str(RESOURCE_ROOT)}
+    report['voice_runtime'] = {'opencv': cv2.__version__, 'numpy': np.__version__}
     report['ffmpeg'] = run([tool_path('ffmpeg'), '-version'], timeout=15).decode(errors='replace').splitlines()[0]
     app = App()
     server = LocalHTTPServer(('127.0.0.1', 0), handler_for(app))
@@ -89,7 +92,7 @@ def _self_test():
             timeline = empty_timeline()
             timeline['clips'] = [{'asset_id': 'video', 'start': 0, 'end': 1},
                                  {'asset_id': 'video', 'start': 1, 'end': 2}]
-            timeline['music'] = [{'asset_id': 'music'}]
+            timeline['music'] = [{'asset_id': 'music', 'follow_video_end': True}]
             render_timeline(timeline, assets, output)
             report['video'] = probe(output)
             if not report['video']['audio_tracks'] or abs(report['video']['duration'] - 40 / 30) > .04:
@@ -142,7 +145,7 @@ def _run_window(args):
                 def closing(*unused):
                     with app.lock:
                         if app.active:
-                            message('正在生成视频。请等待任务完成，或取消任务后再退出。')
+                            message('有任务正在运行。请等待任务完成，或取消任务后再退出。')
                             return False
                         app.closing = True
                     return True
@@ -178,6 +181,15 @@ def main(argv=None):
     for stream in ('stdout', 'stderr'):
         if getattr(sys, stream) is None:
             setattr(sys, stream, open(os.devnull, 'w', encoding='utf-8'))
+    if args_list[:1] == ['--separate-audio']:
+        # Run the worker before taking the desktop instance lock.
+        try:
+            from .separator import main as separate_audio
+            separate_audio(args_list[1:])
+        except Exception as exc:
+            print(str(exc), file=sys.stderr, flush=True)
+            return 1
+        return 0
     parser = argparse.ArgumentParser(description='烽火剪辑 Windows 桌面版')
     parser.add_argument('--port', type=int, default=0)
     parser.add_argument('--browser', action='store_true')

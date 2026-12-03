@@ -199,6 +199,24 @@ function envelopeGain(points, sourceTime) {
   return points.at(-1)[1];
 }
 
+// Each processed WAV starts at zero, while cuts and fades use original source time.
+function voiceTargets(items, trim = {}) {
+  return items.map(item => ({item, from: item.start, to: item.end, track: trackOf(item),
+    asset_id: item.asset_id, start: trim.start ?? item.start, end: trim.end ?? item.end}));
+}
+
+function coveringEffect(effects, target) {
+  return effects.find(effect => effect.asset_id === target.asset_id && effect.key &&
+    effect.start <= target.start && effect.end >= target.end);
+}
+
+function resolveVoiceTargets(targets, music, effects) {
+  if (!targets?.length || !targets.every(({item, from, to, track}) =>
+    music.includes(item) && item.start === from && item.end === to && trackOf(item) === track)) return null;
+  const matches = targets.map(target => coveringEffect(effects, target));
+  return matches.every(Boolean) ? matches : null;
+}
+
 function previewSources(videoEntries, musicEntries, time) {
   const active = entry => entry.start <= time && time < entry.end;
   const videos = videoEntries.filter(active).sort((a, b) => a.track - b.track);
@@ -220,7 +238,8 @@ function previewSources(videoEntries, musicEntries, time) {
     const {item} = entry;
     const speed = item.speed ?? 1;
     const sourceTime = Math.min(item.end, item.start + (time - entry.start) * speed);
-    sources.push({item, video: false, speed, sourceTime, gain: item.volume * envelopeGain(item.envelope, sourceTime)});
+    sources.push({item, video: false, speed, sourceTime: sourceTime - (item.voice_effect?.start ?? 0),
+      gain: item.volume * envelopeGain(item.envelope, sourceTime)});
   }
   return sources;
 }
@@ -275,6 +294,8 @@ function mountEditor() {
   let revision = 0, savedRevision = 0, saving = null, resetting = false;
   let renderedAssetCount = -1;
   let activeJob = null, renderedRevision = -1, desktop = false, closing = false;
+  let focusedTrack = null, model = {}, installTargets = null;
+  const processed = new Map();
   let updateTimer, updateState = {};
   const sources = new Map();
   const undoStack = [], redoStack = [];
@@ -429,7 +450,9 @@ function mountEditor() {
         $('monitor-mode').textContent = '此素材请使用渲染效果预览';
       }
     });
-    node.src = assets.get(item.asset_id).url;
+    node.src = !video && item.voice_effect
+      ? '/voice/' + encodeURIComponent(item.voice_effect.key) + '.wav?token=' + encodeURIComponent(token)
+      : assets.get(item.asset_id).url;
     return node;
   }
   function renderedMode() {return renderedRevision === revision;}
@@ -512,7 +535,7 @@ function mountEditor() {
     revision++;
   }
   function snapshot() {
-    return {timeline: structuredClone(timeline), selected: selected && {...selected}, targets: {...targets}, position};
+    return {timeline: structuredClone(timeline), selected: selected && {...selected}, targets: {...targets}, focusedTrack, position};
   }
   function finishChange() {
     layout = videoLayout(timeline);
@@ -537,6 +560,7 @@ function mountEditor() {
     timeline = previous.timeline;
     selected = previous.selected;
     targets = previous.targets;
+    focusedTrack = previous.focusedTrack;
     position = previous.position;
     finishChange();
   }
@@ -648,6 +672,65 @@ function mountEditor() {
       $('blur-strength').disabled = !item.blur;
     }
   }
+  function changeSound(action) {
+    const resume = playing;
+    change(action);
+    if (resume && position < layout.duration) togglePlay();
+  }
+  function rememberEffect(assetId, effect) {
+    processed.set(effect.key, {...effect, asset_id: assetId});
+  }
+  function restoreOriginals(items) {
+    changeSound(() => {
+      for (const item of items) {
+        rememberEffect(item.asset_id, item.voice_effect);
+        delete item.voice_effect;
+      }
+    });
+  }
+  function applyVoice(targets, results) {
+    const effects = resolveVoiceTargets(targets, timeline.music, results);
+    if (!effects) {
+      notice('片段已变动，去人声结果未应用。请在当前片段上重新开启。');
+      return;
+    }
+    changeSound(() => targets.forEach((target, i) => {
+      const {key, start, end} = effects[i];
+      target.item.start = target.start;
+      target.item.end = target.end;
+      target.item.voice_effect = {key, start, end};
+    }));
+  }
+  async function startVoice(targets) {
+    if (activeJob || resetting || !targets.length) return;
+    const cached = [...processed.values()];
+    if (targets.every(target => coveringEffect(cached, target))) {
+      applyVoice(targets, cached);
+      return;
+    }
+    if (!model.ready) {
+      installTargets = targets;
+      await openSettings();
+      if (!model.ready) return;
+      $('settings-dialog').close();
+      installTargets = null;
+    }
+    await beginJob('voice', null, targets);
+  }
+  function inspectedAudioTrack() {
+    if (selected) return selected.track === 'music' ? trackOf(selection()) : null;
+    return focusedTrack === 'music' ? targets.music : null;
+  }
+  function trackVoiceItems() {
+    const track = inspectedAudioTrack();
+    return timeline.music.filter(item => trackOf(item) === track && assets.get(item.asset_id)?.has_audio);
+  }
+  function toggleTrackVoice() {
+    const items = trackVoiceItems();
+    const pending = items.filter(item => !item.voice_effect);
+    if (pending.length) return startVoice(voiceTargets(pending));
+    if (items.length) restoreOriginals(items);
+  }
   function editNumber(id, key, min, max, factor = 1) {
     const item = selection(), input = $(id);
     if (!item) return;
@@ -659,10 +742,26 @@ function mountEditor() {
       renderInspector();
       return;
     }
+    if (item.voice_effect && ((key === 'start' && value < item.voice_effect.start) ||
+        (key === 'end' && value > item.voice_effect.end))) {
+      renderInspector();
+      if (activeJob) {notice('请等待当前任务完成后再延长已去人声的片段。'); return;}
+      return startVoice(voiceTargets([item], {[key]: value}));
+    }
     change(() => {item[key] = value;});
   }
   function renderControls() {
     const item = selection(), video = selected?.track === 'clips';
+    const audioSelected = item && !video && assets.get(item.asset_id)?.has_audio;
+    $('voice-field').hidden = !audioSelected;
+    $('voice-toggle').checked = !!item?.voice_effect;
+    $('voice-toggle').disabled = !audioSelected || !!activeJob || importing || resetting;
+    const track = inspectedAudioTrack(), items = trackVoiceItems();
+    $('voice-track-field').hidden = track === null || !items.length;
+    const restore = items.length && items.every(clip => clip.voice_effect);
+    $('voice-track').textContent = restore ? '恢复 A' + (track + 1) + ' 已有片段原声' : '为 A' + (track + 1) + ' 已有片段去人声';
+    $('voice-track').disabled = !ready || !!activeJob || importing || resetting;
+    $('install-voice-model').disabled = !!activeJob || resetting || !model.runtime_installed;
     $('add-video').disabled = $('add-audio').disabled = !ready || importing;
     $('add-video-track').disabled = $('add-audio-track').disabled = !ready || resetting;
     $('undo').disabled = !undoStack.length || resetting;
@@ -697,12 +796,14 @@ function mountEditor() {
   function focusTrack(track, number) {
     if (!ready || resetting) return;
     targets[track] = number;
+    focusedTrack = track;
     selected = null;
     render();
   }
   function addTrack(track) {
     change(() => {
       enableTracks(timeline);
+      focusedTrack = track;
       targets[track] = timeline[trackField(track)]++;
       selected = null;
     });
@@ -818,7 +919,7 @@ function mountEditor() {
       const text = element('span', 'clip-text');
       if (entry.overlap) text.style.marginLeft = entry.overlap * scale + 'px';
       const details = (video || item.speed ? (item.speed ?? 1) + '×  ' : '') + clock(entry.end - entry.start)
-        + (video && item.audio_detached ? ' · 原声已分离' : '');
+        + (video && item.audio_detached ? ' · 原声已分离' : '') + (!video && item.voice_effect ? ' · 已去人声' : '');
       text.append(element('strong', '', asset.name), element('small', '', details));
       clip.append(text);
       clip.draggable = true;
@@ -936,7 +1037,8 @@ function mountEditor() {
   function showJob(job, kind) {
     $('job-bar').hidden = false;
     const percent = Number(job.progress) || 0;
-    $('job-label').textContent = (kind === 'preview' ? '渲染效果预览' : '导出成片') + ' · ' + (job.stage || '准备中') + ' ' + Math.round(percent) + '%';
+    const names = {preview: '渲染效果预览', export: '导出成片', voice: '去人声', 'voice-model': '下载去人声模型'};
+    $('job-label').textContent = names[kind] + ' · ' + (job.stage || '准备中') + ' ' + Math.round(percent) + '%';
     $('job-progress').value = percent;
   }
   function useRendered(result) {
@@ -948,7 +1050,29 @@ function mountEditor() {
     $('monitor-mode').textContent = '渲染效果';
     rendered.addEventListener('loadedmetadata', () => {if (renderedMode()) seek(position);}, {once: true});
   }
-  async function pollJob(id, kind, jobRevision) {
+  // A page refresh can lose the JS object references while the local job keeps running.
+  // Reconnect only to the requested slots if their source, cut and placement still match.
+  const pendingVoiceKey = 'videocut-pending-voice';
+  function stashVoice(id, kind, targets) {
+    const slots = targets.map(({item, start, end}) => ({index: timeline.music.indexOf(item),
+      source: item.asset_id, from: item.start, to: item.end, track: trackOf(item), offset: item.offset, start, end}));
+    try {sessionStorage.setItem(pendingVoiceKey, JSON.stringify({id, kind, instance: token.slice(-12), slots}));} catch (_) {}
+  }
+  function savedVoice() {
+    try {
+      const record = JSON.parse(sessionStorage.getItem(pendingVoiceKey));
+      return record?.instance === token.slice(-12) ? record : null;
+    } catch (_) {return null;}
+  }
+  function reconnectVoice(record) {
+    return record?.slots?.flatMap(slot => {
+      const item = timeline.music[slot.index];
+      return item && item.asset_id === slot.source && item.offset === slot.offset &&
+        item.start === slot.from && item.end === slot.to && trackOf(item) === slot.track
+        ? voiceTargets([item], slot) : [null];
+    });
+  }
+  async function pollJob(id, kind, jobRevision, requested) {
     while (activeJob === id && !closing) {
       let job;
       try {job = await api('/api/job?id=' + encodeURIComponent(id));}
@@ -957,9 +1081,22 @@ function mountEditor() {
         $('job-label').textContent = '正在重新连接本机任务…';
         await new Promise(resolve => setTimeout(resolve, 1000)); continue;
       }
-      kind = job.kind === 'preview' ? 'preview' : (kind || 'export');
+      kind = job.kind || kind;
       showJob(job, kind);
       if (job.state === 'complete') {
+        if (kind === 'voice') {
+          const results = job.result?.voice_results ?? job.voice_results;
+          if (!Array.isArray(results) || !results.length) throw new Error('未收到去人声结果，请重试。');
+          for (const result of results) rememberEffect(result.asset_id, result);
+          if (requested?.length && requested.every(Boolean)) applyVoice(requested, results);
+          else notice('去人声处理完成。请在需要的片段上开启效果以使用处理结果。');
+          return true;
+        }
+        if (kind === 'voice-model') {
+          model = job.result.voice_model;
+          renderModel();
+          return true;
+        }
         if (kind === 'export') {
           $('output-path').textContent = job.result.output;
           $('download').href = job.result.download_url || job.result.url;
@@ -970,13 +1107,14 @@ function mountEditor() {
         return;
       }
       if (job.state === 'cancelled') return;
-      if (job.state === 'failed' || job.state === 'error') throw new Error(job.error || '渲染失败，请重试。');
+      if (job.state === 'failed' || job.state === 'error') throw new Error(job.error || '任务失败，请重试。');
       await new Promise(resolve => setTimeout(resolve, 450));
     }
   }
-  async function beginJob(kind, resumed) {
-    if (activeJob || resetting || (!resumed && !layout.duration)) return;
-    pause();
+  async function beginJob(kind, resumed, requested) {
+    const rendering = kind === 'preview' || kind === 'export';
+    if (activeJob || resetting || (!resumed && rendering && !layout.duration)) return;
+    if (rendering) pause();
     activeJob = resumed || 'pending';
     // After a reload the current draft may already have newer edits than the job.
     const jobRevision = resumed ? -1 : revision;
@@ -984,13 +1122,47 @@ function mountEditor() {
     $('cancel').disabled = !resumed;
     showJob({}, kind);
     try {
-      const id = resumed || (await api('/api/' + kind, timeline)).id;
+      let id = resumed;
+      if (!id) {
+        if (kind === 'voice-model') id = (await api('/api/voice-model/install', {})).id;
+        else if (kind === 'voice') {
+          const items = requested.map(({asset_id, start, end}) => ({asset_id, start, end}));
+          id = (await api('/api/voice', {items})).id;
+        } else id = (await api('/api/' + kind, timeline)).id;
+        if (requested) stashVoice(id, kind, requested);
+      }
       activeJob = id;
       $('cancel').disabled = false;
-      await pollJob(id, kind, jobRevision);
+      return await pollJob(id, kind, jobRevision, requested);
     } finally {
+      if (kind === 'voice' || kind === 'voice-model') {try {sessionStorage.removeItem(pendingVoiceKey);} catch (_) {}}
       activeJob = null; $('job-bar').hidden = true; renderControls();
     }
+  }
+  async function installModel(resumed, requested) {
+    if (await beginJob('voice-model', resumed, requested) && requested?.length && requested.every(Boolean)) {
+      await startVoice(requested);
+    }
+  }
+  function renderModel() {
+    let message;
+    if (model.ready) message = '模型已就绪，去人声在本机运行。';
+    else if (model.runtime_installed === false) message = '缺少运行组件。' + (model.setup_command || '请重新安装完整应用。');
+    else message = '首次使用需从模型发布页下载约 64 MiB，下载后可离线处理。';
+    $('voice-model-status').textContent = message;
+    $('install-voice-model').hidden = model.ready || model.runtime_installed === false;
+    $('manual-voice-model').hidden = model.ready || !model.model_url || !model.model_path;
+    $('voice-model-url').textContent = model.model_url || '';
+    $('voice-model-path').textContent = model.model_path || '';
+  }
+  async function openSettings() {
+    if (!$('settings-dialog').open) $('settings-dialog').showModal();
+    renderModel();
+    await Promise.all([readUpdate(), api('/api/state').then(state => {
+      model = state.voice_model || {};
+      renderModel();
+      renderControls();
+    })]);
   }
   async function readUpdate() {
     if (closing) return;
@@ -1020,6 +1192,9 @@ function mountEditor() {
       await api('/api/project/reset', {});
       invalidate();
       assets.clear();
+      processed.clear();
+      focusedTrack = null;
+      installTargets = null;
       timeline = emptyTimeline(defaultPreset);
       layout = videoLayout(timeline); music = musicLayout(timeline.music, layout.pictureDuration);
       selected = null; position = 0;
@@ -1091,6 +1266,14 @@ function mountEditor() {
   on('trim-end', 'change', () => editNumber('trim-end', 'end', 0, Infinity));
   on('offset', 'change', setOffset);
   on('volume', 'change', () => editNumber('volume', 'volume', 0, 2, 0.01));
+  on('voice-toggle', 'change', () => {
+    const item = selection();
+    if (!item || selected.track !== 'music' || activeJob) return;
+    $('voice-toggle').checked = !!item.voice_effect;
+    if (item.voice_effect) restoreOriginals([item]);
+    else return startVoice(voiceTargets([item]));
+  });
+  on('voice-track', 'click', toggleTrackVoice);
   on('follow-video-end', 'change', () => change(() => {
     enableTracks(timeline);
     selection().follow_video_end = $('follow-video-end').checked;
@@ -1108,7 +1291,13 @@ function mountEditor() {
     await api('/api/cancel', {id: activeJob}); $('cancel').disabled = true;
   });
   on('open-output', 'click', () => api('/api/open-output', {}));
-  on('settings', 'click', async () => {$('settings-dialog').showModal(); await readUpdate();});
+  on('settings', 'click', () => {installTargets = null; return openSettings();});
+  on('install-voice-model', 'click', async () => {
+    const requested = installTargets;
+    installTargets = null;
+    $('settings-dialog').close();
+    await installModel(null, requested);
+  });
   $('settings-dialog').addEventListener('cancel', event => {if (resetting) event.preventDefault();});
   on('close-settings', 'click', () => $('settings-dialog').close());
   on('new-project', 'click', newProject);
@@ -1156,6 +1345,7 @@ function mountEditor() {
   new ResizeObserver(() => {renderTracks();}).observe($('track-scroll'));
   async function load() {
     const [project, state] = await Promise.all([api('/api/project'), api('/api/state')]);
+    model = state.voice_model || {};
     defaultPreset = state.default_preset;
     if (!defaultPreset) throw new Error('无法读取内置剪辑方案，请重新打开工作台。');
     $('preset-name').textContent = defaultPreset.name;
@@ -1167,6 +1357,13 @@ function mountEditor() {
     $('preset-music-volume').textContent = Math.round(defaultPreset.music_volume * 100) + '%';
     for (const asset of project.assets) assets.set(asset.id, asset);
     timeline = restoreTimeline(project.timeline, assets, defaultPreset);
+    const missing = new Set(project.unavailable_voice_keys || []);
+    let repaired = false;
+    for (const item of timeline.music) {
+      if (!item.voice_effect) continue;
+      if (missing.has(item.voice_effect.key)) {delete item.voice_effect; repaired = true;}
+      else rememberEffect(item.asset_id, item.voice_effect);
+    }
     ready = true;
     desktop = state.desktop;
     $('quit').hidden = !desktop;
@@ -1177,12 +1374,24 @@ function mountEditor() {
     if (selected) targets[selected.track] = trackOf(selection());
     render();
     saveLabel('本机草稿', true);
-    if (state.active) await beginJob(state.active_kind, state.active).catch(notice);
+    if (repaired) {
+      notice('去人声文件不完整，受影响的片段已恢复原声。可重新开启去人声。');
+      revision++;
+      await save();
+    }
+    const record = savedVoice();
+    const id = state.active || record?.id;
+    if (id) {
+      const requested = id === record?.id ? reconnectVoice(record) : null;
+      const kind = state.active ? state.active_kind : record.kind;
+      if (kind === 'voice-model') await installModel(id, requested).catch(notice);
+      else await beginJob(kind, id, requested).catch(notice);
+    }
   }
   load().catch(error => {saveLabel('工作台载入失败'); notice(error);});
 }
 if (typeof document !== 'undefined') mountEditor();
 if (typeof module !== 'undefined' && module.exports) module.exports = {
-  previewSources, detachAudio, dropOnTrack,
+  previewSources, detachAudio, dropOnTrack, voiceTargets, resolveVoiceTargets,
   videoLayout, musicLayout, splitItem, emptyTimeline, restoreTimeline, newItem, applyDefaultEffects, pictureOpacity, clock,
 };

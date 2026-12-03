@@ -11,6 +11,7 @@ import wave
 
 from .audio_model import ENGINE_VERSION, MODEL_SHA256, SAMPLE_RATE, require_model
 from .media import ROOT, LoggedProcess, ffmpeg_args, run
+from .paths import FROZEN
 
 VOICE_MODES = ('keep','game_track','reduce')
 MUSIC_VOICE_MODES = ('keep','instrumental')
@@ -76,9 +77,45 @@ def write_pcm(path, chunks):
 def cached_audio_valid(path, expected_frames):
     try:
         with wave.open(str(path),'rb') as audio:
-            return audio.getnchannels()==2 and audio.getsampwidth()==2 and audio.getframerate()==SAMPLE_RATE and audio.getnframes()==expected_frames and len(audio.readframes(expected_frames))==expected_frames*4
-    except (OSError,EOFError,wave.Error):
+            if (expected_frames < 1 or audio.getnchannels() != 2 or audio.getsampwidth() != 2
+                    or audio.getframerate() != SAMPLE_RATE or audio.getnframes() != expected_frames):
+                return False
+            audio.setpos(expected_frames - 1)
+            return len(audio.readframes(1)) == 4
+    # The RIFF chunk reader raises RuntimeError when a corrupt chunk length
+    # seeks outside its parent (before Wave_read can report wave.Error).
+    except (OSError, EOFError, wave.Error, RuntimeError):
         return False
+
+
+def run_separator(source, destination, ctx, label, low, high, *, timeout=None):
+    progress = destination.with_suffix('.progress.json')
+    ctx.update(label,low,'CPU 正在加载人声模型，可随时取消')
+    started = time.monotonic()
+    worker_args = ['--separate-audio'] if FROZEN else ['-m', 'videocut.separator']
+    command = [sys.executable, *worker_args, source, destination, progress]
+    with LoggedProcess(command,ctx) as child:
+        last = None
+        while True:
+            ctx.check()
+            try:
+                child.process.wait(timeout=.25)
+                break
+            except subprocess.TimeoutExpired:
+                if timeout is not None and time.monotonic()-started > timeout:
+                    child.outcome='timeout'
+                    raise RuntimeError('AI 人声处理超过 30 分钟，请缩短成片或使用独立游戏音轨。')
+                try:
+                    state = json.loads(progress.read_text(encoding='utf-8'))
+                    done,total=state['done'],max(1,state['total'])
+                    if (done,total) != last:
+                        ctx.update(label,low+(high-low)*done/total,f'CPU · {done} / {total} 段')
+                        last=(done,total)
+                except (OSError,ValueError,KeyError):
+                    pass
+        child.check_result()
+    ctx.check()
+    return json.loads(progress.read_text(encoding='utf-8'))
 
 
 def reduce_voice(source, destination, ctx, label, low, high):
@@ -93,34 +130,9 @@ def reduce_voice(source, destination, ctx, label, low, high):
         ctx.update(label,high,'复用已处理的音频')
         ctx.record('audio_cache_hit',source=str(source),cache_key=key)
         return cached, {'mode':'ai','model_sha256':MODEL_SHA256,'device':'CPU','cache_hit':True}
-    progress = destination.with_suffix('.progress.json')
-    ctx.update(label,low,'CPU 正在加载人声模型，可随时取消')
-    started = time.monotonic()
-    command = [sys.executable, '-m', 'videocut.separator', source, destination, progress]
-    with LoggedProcess(command,ctx) as child:
-        last = None
-        while True:
-            ctx.check()
-            try:
-                child.process.wait(timeout=.25)
-                break
-            except subprocess.TimeoutExpired:
-                if time.monotonic()-started > 1800:
-                    child.outcome='timeout'
-                    raise RuntimeError('AI 人声处理超过 30 分钟，请缩短成片或使用独立游戏音轨。')
-                try:
-                    state = json.loads(progress.read_text(encoding='utf-8'))
-                    done,total=state['done'],max(1,state['total'])
-                    if (done,total) != last:
-                        ctx.update(label,low+(high-low)*done/total,f'CPU · {done} / {total} 段')
-                        last=(done,total)
-                except (OSError,ValueError,KeyError):
-                    pass
-        child.check_result()
-    ctx.check()
+    details = run_separator(source, destination, ctx, label, low, high, timeout=1800)
     if not cached_audio_valid(destination,frames):
         raise RuntimeError('人声处理输出损坏或时长不符，未继续混音。')
-    details=json.loads(progress.read_text(encoding='utf-8'))
     CACHE.mkdir(parents=True,exist_ok=True)
     # Atomic cache publication; partial or cancelled output never becomes a hit.
     destination.replace(cached)

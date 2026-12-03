@@ -61,6 +61,16 @@ class PackagingTests(unittest.TestCase):
             extract_verified_ffmpeg(archive, root / 'tools', config)
             self.assertEqual((root / 'tools' / 'ffmpeg' / 'bin' / 'ffmpeg.exe').read_bytes(), b'wrong executable')
 
+    def test_portable_archive_excludes_separately_installed_model(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = Path(temporary)
+            (bundle / 'FenghuoClip.exe').touch()
+            model = bundle / '_internal' / '.tools' / 'audio' / 'Kim_Vocal_2.onnx'
+            model.parent.mkdir(parents=True)
+            model.touch()
+            with self.assertRaisesRegex(ValueError, 'weights'):
+                validate_bundle_layout(bundle)
+
     def test_version_is_literal_and_rejects_non_release_versions(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -15,6 +15,16 @@ their original source URLs.
 WebView2 Evergreen Runtime and .NET Framework are supplied by Windows/Microsoft,
 not installed or redistributed by this archive.
 
+Local vocal removal
+-------------------
+CPU inference uses NumPy and the opencv-python wheel. Their license files,
+including bundled third-party notices, are in numpy/ and opencv-python/.
+The MDX method and model are credited to Ultimate Vocal Remover developers
+and KimberleyJSN. Users can obtain the Kim_Vocal_2 weights from the UVR model
+repository. The weights are installed separately at the user's request.
+https://github.com/Anjok07/ultimatevocalremovergui#license
+https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models
+
 FFmpeg
 ------
 The separate ffmpeg.exe and ffprobe.exe programs are the Gyan 9.0.2 essentials

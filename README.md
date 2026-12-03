@@ -13,9 +13,15 @@
 
 当前草稿自动保存在本机，重启可以接着剪。要开始下一条时间线，在“应用设置”中选择“新建草稿”。旧版本保存的视频文件也可以直接导入。
 
+## 给音轨去人声
+
+选中时间线上的音频片段，在右侧打开 **去人声**。视频原声可以先点 **分离音频**，再选中分出的片段。要处理整条音轨，点左侧轨道名，再点 **为 A1 已有片段去人声**（按钮上的编号随轨道变化）。处理完成后可以播放试听，关闭片段的开关即可恢复原声。处理歌曲时通常会留下伴奏。游戏或现场录音里的说话声可能有残留，部分音效也可能受到影响。
+
+首次使用时，在 **应用设置 → 去人声模型** 点击下载，约 64 MiB。桌面版自带运行组件，模型就绪后可离线处理。[离线安装与源码版说明](docs/DESKTOP.md#安装去人声模型)
+
 ## 运行
 
-Windows 免安装版请完整解压 `FenghuoClip-0.5.2-windows-x64.zip`，双击 `FenghuoClip/FenghuoClip.exe`。成片默认保存在 `%LOCALAPPDATA%\FenghuoClip\outputs`，导出后可从页面打开文件夹。[桌面版使用与构建说明](docs/DESKTOP.md)
+Windows 免安装版请完整解压 `FenghuoClip-0.6.0-windows-x64.zip`，双击 `FenghuoClip/FenghuoClip.exe`。成片默认保存在 `%LOCALAPPDATA%\FenghuoClip\outputs`，导出后可从页面打开文件夹。[桌面版使用与构建说明](docs/DESKTOP.md)
 
 从源码运行需要 Python 3.12 和 FFmpeg。Windows 首次运行时，在仓库根目录执行下列命令。环境准备完成后，日常双击 [start.cmd](start.cmd) 即可打开工作台。
 

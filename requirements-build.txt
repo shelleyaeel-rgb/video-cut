@@ -1,5 +1,6 @@
 # Build with 64-bit CPython 3.12 on Windows.
 -r requirements.txt
+-r requirements-audio.txt
 pyinstaller==6.16.0
 pyinstaller-hooks-contrib==2025.9
 pywebview==6.0

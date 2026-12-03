@@ -34,7 +34,7 @@ a = Analysis(
     [str(root / 'scripts' / 'desktop_entry.py')],
     pathex=[str(root)], binaries=webview_binaries, datas=datas,
     hiddenimports=hiddenimports, hookspath=[], hooksconfig={}, runtime_hooks=[],
-    excludes=['cv2', 'numpy', 'onnxruntime', 'rapidocr_onnxruntime', 'tkinter', 'matplotlib', 'scipy', 'pytest', 'IPython', 'PyQt5', 'PyQt6', 'PySide2', 'PySide6'],
+    excludes=['onnxruntime', 'rapidocr_onnxruntime', 'tkinter', 'matplotlib', 'scipy', 'pytest', 'IPython', 'PyQt5', 'PyQt6', 'PySide2', 'PySide6'],
     noarchive=False,
 )
 pyz = PYZ(a.pure)

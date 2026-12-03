@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from videocut.media import ffmpeg_args, probe, run
 from videocut.montage import DEFAULT_PRESET, render_timeline, validate_timeline
+from videocut.voice_effect import voice_key
 
 
 class TimelineValidationTests(unittest.TestCase):
@@ -101,6 +102,34 @@ class TimelineValidationTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('VIDEOCUT_INTEGRATION') == '1', 'Enable real FFmpeg tests')
 class MontageRenderTests(unittest.TestCase):
+    def test_voice_preview_and_export_use_the_same_source_time_and_volume_curve(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            ident = 'a' * 32
+            key = voice_key(ident, 1, 3)
+            cache_file = folder / (key + '.wav')
+            run(ffmpeg_args() + ['-f', 'lavfi', '-i', 'sine=frequency=770:duration=2',
+                                 '-ar', '44100', '-ac', '2', cache_file])
+            original = folder / 'original.wav'
+            run(ffmpeg_args() + ['-f', 'lavfi', '-i', 'sine=frequency=330:duration=4', original])
+            assets = {ident: dict(probe(original), path=original),
+                      'reference': dict(probe(cache_file), path=cache_file)}
+            item = {'asset_id': ident, 'start': 1.5, 'end': 2.75, 'offset': .2, 'speed': 1.5,
+                    'volume': .8, 'envelope': [[1.75, .2], [2.5, 1.]],
+                    'voice_effect': {'key': key, 'start': 1, 'end': 3}}
+            reference = dict(item, asset_id='reference', start=.5, end=1.75,
+                             envelope=[[.75, .2], [1.5, 1.]])
+            del reference['voice_effect']
+            def rendered_audio(clip, preview):
+                path = folder / 'output.mp4'
+                render_timeline({'audio_tracks': 1, 'music': [clip]}, assets, path,
+                                preview=preview, voice_directory=folder)
+                return run(ffmpeg_args() + ['-i', path, '-vn', '-f', 's16le', '-'])
+            expected = rendered_audio(reference, True)
+            self.assertTrue(any(expected))
+            for preview in (True, False):
+                self.assertEqual(rendered_audio(item, preview), expected)
+
     def test_overlays_reveal_lower_picture_and_mix_attached_and_detached_audio(self):
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)

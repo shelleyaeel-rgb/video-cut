@@ -2,7 +2,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {videoLayout, musicLayout, splitItem, emptyTimeline, restoreTimeline, newItem,
-  pictureOpacity, previewSources, detachAudio, dropOnTrack, applyDefaultEffects, clock} = require('../web/app.js');
+  pictureOpacity, previewSources, detachAudio, dropOnTrack, applyDefaultEffects, clock,
+  voiceTargets, resolveVoiceTargets} = require('../web/app.js');
 
 const project = (clips = [], music = []) => ({clips, music, transition: 0.4});
 const clip = (end, extra = {}) => ({asset_id: 'v', start: 0, end, speed: 1, blur: true, blur_strength: 'normal', volume: 1, ...extra});
@@ -264,4 +265,39 @@ test('detached audio stays in sync at the clip speed and plays alongside music a
   assert.deepEqual(gap.map(source => [source.video, source.item, source.sourceTime, source.gain]),
     [[false, detached, 4, 0.8], [false, bgm, 3.5, 0.4]]);
   assert.equal(previewSources(video, sound, 4).length, 1);
+});
+
+test('processed audio uses WAV-relative time but keeps fades, speed and split points in source time', () => {
+  const voice_effect = {key: 'result', start: 2, end: 9};
+  const saved = project([], [{asset_id: 'a', start: 3, end: 6, offset: 4, volume: 1, speed: 2,
+    envelope: [[3, 0], [5, 1]], voice_effect}]);
+  const timeline = restoreTimeline(saved, assets, preset);
+  const sample = () => previewSources([], musicLayout(timeline.music).entries, 4.5)[0];
+  assert.equal(sample().sourceTime, 2);
+  assert.equal(sample().gain, 0.5);
+  assert.ok(splitItem(timeline, 'music', 0, 4.5));
+  assert.equal(sample().sourceTime, 2);
+  assert.deepEqual(timeline.music[1].voice_effect, voice_effect);
+  delete timeline.music[1].voice_effect;
+  assert.equal(sample().sourceTime, 4);
+  assert.equal(sample().gain, 0.5);
+  assert.equal(timeline.music[0].voice_effect.key, 'result');
+});
+
+test('batch voice processing affects only original clips and rejects partial, stale or incomplete results', () => {
+  const original = {asset_id: 'a', start: 2, end: 6, offset: 0, volume: 1};
+  const other = {...original, asset_id: 'b'}, added = {...original};
+  const items = [original, other], pending = voiceTargets(items);
+  items.push(added);
+  const a = {asset_id: 'a', key: 'a-result', start: 2, end: 6};
+  const b = {asset_id: 'b', key: 'b-result', start: 1, end: 8};
+  assert.deepEqual(resolveVoiceTargets(pending, items, [b, a]), [a, b]);
+  assert.equal(resolveVoiceTargets(pending, items, [b]), null);
+  assert.equal(resolveVoiceTargets(pending, [added, other], [a, b]), null);
+  const extended = voiceTargets([original], {start: 1});
+  assert.equal(resolveVoiceTargets(extended, items, [a]), null);
+  assert.equal(original.start, 2);
+  assert.deepEqual(resolveVoiceTargets(extended, items, [{...a, start: 1}]), [{...a, start: 1}]);
+  other.end = 5;
+  assert.equal(resolveVoiceTargets(pending, items, [a, b]), null);
 });

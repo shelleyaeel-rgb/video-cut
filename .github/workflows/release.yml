@@ -21,6 +21,7 @@ jobs:
           cache: pip
           cache-dependency-path: |
             requirements.txt
+            requirements-audio.txt
             requirements-build.txt
       - uses: actions/setup-node@v4
         with:
@@ -43,6 +44,8 @@ jobs:
           python -m unittest -v tests.test_http tests.test_project_store tests.test_logs tests.test_desktop tests.test_packaging tests.test_updater
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s tests -p "test_montage*.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest -v tests.test_audio_model tests.test_voice_effect
       - name: Test frontend
         run: node --test tests/test_frontend.cjs
       - name: Build, verify frozen executable and package update

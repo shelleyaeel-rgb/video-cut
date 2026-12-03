@@ -67,8 +67,10 @@
           </div>
           <label class="setting">轨道起点（秒）<input id="offset" type="number" min="0" step="any"></label>
           <label id="gain-field" class="setting"><span id="gain-label">原声音量</span><span class="gain"><input id="volume" aria-label="音量百分比" type="number" min="0" max="200" step="1"> %</span></label>
+          <label id="voice-field" class="setting" hidden>去人声<input id="voice-toggle" type="checkbox" class="switch"></label>
           <label id="music-end-option" class="setting" hidden>随视频结尾停止<input id="follow-video-end" type="checkbox" class="switch"></label>
         </div>
+        <div id="voice-track-field" hidden><button id="voice-track" disabled></button></div>
         <div class="project-fields">
           <h3>剪辑方案</h3>
           <details class="preset-details">
@@ -119,6 +121,12 @@
   <header class="panel-head"><h2>应用设置</h2><button id="close-settings" aria-label="关闭设置">×</button></header>
   <div class="dialog-body"><h3>烽火剪辑 <span id="version" class="quiet"></span></h3><p id="update-info" class="hint" role="status"></p>
     <div class="dialog-actions"><button id="check-update">检查更新</button><button id="download-update" hidden>下载更新</button><button id="install-update" hidden>安装并重启</button></div>
+    <div class="model-settings"><h3>去人声模型</h3><p id="voice-model-status" class="hint" role="status"></p>
+      <button id="install-voice-model" hidden>下载去人声模型（约 64 MiB）</button>
+      <details id="manual-voice-model" hidden><summary>手动安装</summary>
+        <p class="hint">可在有网络的电脑上从以下地址下载模型文件。</p><code id="voice-model-url"></code>
+        <p class="hint">把文件复制到本机的以下位置，再重新打开设置。</p><code id="voice-model-path"></code>
+      </details></div>
     <div class="dialog-actions"><a id="logs" download="diagnostics.zip">下载诊断日志 ↓</a><button id="new-project">新建草稿</button><button id="quit" hidden>退出应用</button></div>
     <p id="log-status" class="hint diagnostics-note"></p>
   </div>

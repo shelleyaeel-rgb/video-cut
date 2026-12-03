@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = 'FenghuoClip'
 RUNTIME_PACKAGES = (
     'pywebview', 'pythonnet', 'clr-loader', 'cffi', 'pycparser', 'proxy-tools',
-    'bottle', 'typing-extensions',
+    'bottle', 'typing-extensions', 'numpy', 'opencv-python',
 )
 
 
@@ -131,6 +131,8 @@ def validate_bundle_layout(bundle):
             raise ValueError(f'Unexpected portable bundle file: {relative}')
         if any(part in ('data', 'work', 'outputs', '.venv', '.git') for part in relative.parts[:2]):
             raise ValueError(f'User/development data cannot be shipped: {relative}')
+        if path.name.casefold() == 'kim_vocal_2.onnx':
+            raise ValueError(f'Vocal model weights must be installed separately: {relative}')
 
 
 def write_release_archive(bundle, output, version):

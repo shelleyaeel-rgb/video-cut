@@ -4,11 +4,13 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+import wave
 from pathlib import Path
 from urllib.parse import urlencode
 from unittest.mock import patch
 
 from videocut.server import App, LocalHTTPServer, handler_for
+from videocut.voice_effect import voice_key
 
 
 class HttpTests(unittest.TestCase):
@@ -101,8 +103,9 @@ class HttpTests(unittest.TestCase):
         with self.request('/api/project') as response:
             self.assertEqual(json.load(response), {'timeline': timeline, 'assets': [asset, overlay]})
 
-        def encode(spec, assets, destination, ctx, *, preview=False):
+        def encode(spec, assets, destination, ctx, *, preview=False, voice_directory=None):
             self.assertEqual(spec, timeline)
+            self.assertEqual(voice_directory, self.app.project.voice_directory)
             self.assertEqual(Path(assets[asset['id']]['path']).read_bytes(), b'0123456789')
             self.assertEqual(Path(assets[overlay['id']]['path']).read_bytes(), b'overlay')
             destination.write_bytes(b'test mp4')
@@ -125,6 +128,43 @@ class HttpTests(unittest.TestCase):
         with self.request('/api/export', {'clips': [{'asset_id': '../example', 'end': 2}]}) as response:
             self.assertEqual(response.status, 400)
         self.assertIsNone(self.app.active)
+
+    def test_voice_result_can_be_played_saved_and_restored(self):
+        metadata = {'width': 0, 'height': 0, 'duration': 2, 'audio_tracks': [{}]}
+        with patch('videocut.project_store.probe', return_value=metadata):
+            with self.request('/api/assets?name=track.wav&type=audio', b'audio') as response:
+                asset = json.load(response)['id']
+        item = {'asset_id': asset, 'start': .5, 'end': 1.5}
+        key = voice_key(asset, .5, 1.5)
+        cache = self.app.project.voice_directory
+        cache.mkdir(exist_ok=True)
+        path = cache / (key + '.wav')
+        with wave.open(str(path), 'wb') as wav:
+            wav.setparams((2, 2, 44100, 0, 'NONE', 'not compressed'))
+            wav.writeframes(bytes(44100 * 4))
+        with self.request('/api/voice', {'items': [item, item]}) as response:
+            self.assertEqual(response.status, 202)
+            job_id = json.load(response)['id']
+        self.app.jobs[job_id]['_thread'].join(3)
+        result = self.app.snapshot(job_id)
+        self.assertEqual(result['state'], 'complete', result)
+        self.assertEqual(result['result']['voice_results'], [dict(item, key=key)])
+        url = '/voice/' + key + '.wav'
+        with self.request(url, auth=False) as response:
+            self.assertEqual(response.status, 403)
+        with self.request(url, headers={'Range': 'bytes=0-3'}) as response:
+            self.assertEqual((response.status, response.read()), (206, b'RIFF'))
+        effect = {'key': key, 'start': .5, 'end': 1.5}
+        timeline = {'audio_tracks': 1, 'music': [dict(item, start=.75, voice_effect=effect)]}
+        body = {'assets': [asset], 'timeline': timeline}
+        with self.request('/api/project', body) as response:
+            self.assertEqual(response.status, 200)
+        self.assertEqual(self.app.project_view()['timeline'], timeline)
+        timeline['music'][0]['start'] = 0
+        with self.request('/api/project', body) as response:
+            self.assertEqual(response.status, 400)
+        path.unlink()
+        self.assertEqual(self.app.project_view()['unavailable_voice_keys'], [key])
 
     def test_update_check_and_desktop_exit(self):
         with patch.object(self.app.updater, 'check', return_value={'state': 'checking'}):

@@ -1,5 +1,4 @@
-numpy==2.2.6
-opencv-python==4.12.0.88
+-r requirements-audio.txt
 # RapidOCR includes the local Chinese text detection/recognition ONNX models.
 rapidocr-onnxruntime==1.4.4
 onnxruntime==1.20.1

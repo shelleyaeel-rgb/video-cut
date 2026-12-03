@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 
 from .media import Context, LoggedProcess, ffmpeg_args, probe
+from .voice_effect import cached_voice, voice_key
 
 
 FPS = 30
@@ -41,6 +42,8 @@ class Music:
     volume: float
     speed: float
     envelope: list
+    effect_file: Path | None = None
+    effect_start: float = 0.
 
 
 @dataclass(frozen=True)
@@ -119,7 +122,23 @@ def _envelope(item, duration):
     return envelope
 
 
-def validate_timeline(timeline, assets, *, allow_empty=False):
+def voice_range(item, asset):
+    """Return the original source interval covered by an enabled effect."""
+    effect = item.get('voice_effect')
+    if effect is None:
+        return None
+    if not isinstance(effect, dict):
+        raise ValueError('去人声设置无效，请重新处理。')
+    duration = asset['duration']
+    start = _number(effect.get('start'), '去人声入点', high=duration)
+    end = _number(effect.get('end'), '去人声出点', high=duration)
+    if (end <= start or start > item.get('start', 0) or end < item.get('end', duration)
+            or effect.get('key') != voice_key(item['asset_id'], start, end)):
+        raise ValueError('去人声结果与当前片段不匹配，请重新处理。')
+    return start, end
+
+
+def validate_timeline(timeline, assets, *, allow_empty=False, voice_directory=None):
     if not isinstance(timeline, dict):
         raise ValueError('时间线格式错误。')
     rows = timeline.get('clips', [])
@@ -177,6 +196,13 @@ def validate_timeline(timeline, assets, *, allow_empty=False):
     music = []
     for item in music_rows:
         asset, start, end = _source(item, assets, '音频')
+        interval = voice_range(item, asset)
+        effect_file, effect_start = None, 0.
+        if interval and voice_directory is not None:
+            effect_start, effect_end = interval
+            effect_file = cached_voice(item['asset_id'], effect_start, effect_end, voice_directory)
+            if effect_file is None:
+                raise ValueError('去人声文件缺失或损坏，请重新处理该片段。')
         _integer(item.get('track', 0), '音频轨号', 0, audio_count - 1)
         offset = _number(item.get('offset', 0), '音频在时间线上的位置')
         volume = _number(item.get('volume', DEFAULT_PRESET['music_volume']), '音频音量', high=2)
@@ -193,7 +219,7 @@ def validate_timeline(timeline, assets, *, allow_empty=False):
             end = min(end, start + (video_end - offset) * speed)
         elif multitrack:
             total = max(total, _frames(offset) + 1, _frames(offset + (end - start) / speed))
-        music.append(Music(asset, start, end, offset, volume, speed, envelope))
+        music.append(Music(asset, start, end, offset, volume, speed, envelope, effect_file, effect_start))
     if not total and not allow_empty:
         raise ValueError('请添加视频，或在音频属性中取消勾选“随视频结尾停止”。')
     fade_frames = min(total, max(1, _frames(fade_out))) if fade_out else 0
@@ -213,7 +239,12 @@ def _seconds(value):
 
 
 def _input(args, source, duration):
-    args.extend(['-threads', '2', '-ss', _seconds(source.start)])
+    start = source.start
+    path = source.asset['path']
+    if isinstance(source, Music) and source.effect_file is not None:
+        start -= source.effect_start
+        path = source.effect_file
+    args.extend(['-threads', '2', '-ss', _seconds(start)])
     if isinstance(source, Clip):
         # Keep pre-roll from the previous keyframe. A trim can fall entirely
         # inside the last displayed frame of a low or variable frame rate clip.
@@ -221,7 +252,7 @@ def _input(args, source, duration):
         args.append('-noaccurate_seek')
     else:
         args.extend(['-t', _seconds(duration)])
-    args.extend(['-i', source.asset['path']])
+    args.extend(['-i', path])
 
 
 def _tempo(speed):
@@ -407,8 +438,11 @@ def _encode(args, ctx, duration, completed, total):
         child.check_result()
 
 
-def render_timeline(timeline, assets, output_path, ctx=None, *, preview=False):
-    plan = validate_timeline(timeline, assets)
+def render_timeline(timeline, assets, output_path, ctx=None, *, preview=False, voice_directory=None):
+    if voice_directory is None:
+        from .paths import DATA_ROOT
+        voice_directory = DATA_ROOT / 'data' / 'montage' / 'voice'
+    plan = validate_timeline(timeline, assets, voice_directory=voice_directory)
     ctx = ctx or Context()
     ctx.check()
     width, height = (_canvas(plan.runs[0].clips[0].asset, preview) if plan.runs else

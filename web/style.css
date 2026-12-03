@@ -84,6 +84,14 @@ input[type=number]{font-family:var(--mono);width:100%}
 .switch:checked:before{left:14px;background:#2a2038}
 .gain{display:flex;align-items:center;gap:5px;font:11px var(--mono)}
 .gain input{width:55px}
+#voice-track-field{margin:10px 0 12px}
+#voice-track{max-width:100%;text-align:left}
+.model-settings{border-block:1px solid var(--line);padding:12px 0;margin-top:14px}
+.model-settings .hint{margin:4px 0}
+.model-settings button{margin-top:4px}
+.model-settings details{margin-top:8px;font-size:12px}
+.model-settings summary{color:var(--violet);cursor:pointer}
+.model-settings code,.model-settings .hint{overflow-wrap:anywhere}
 .project-fields{border-top:1px solid var(--line);padding-top:12px;margin-top:5px}
 .project-fields h3{margin-bottom:8px}
 .preset-details{border:1px solid var(--line);border-radius:5px;padding:7px 9px;background:#27242d}

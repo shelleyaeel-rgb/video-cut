@@ -23,6 +23,7 @@ class ProjectStore:
     def __init__(self, directory):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
+        self.voice_directory = self.directory / 'voice'
         self.database = self.directory / 'editor.sqlite'
         with self.connection() as db:
             db.executescript("""
@@ -121,7 +122,7 @@ class ProjectStore:
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
             assets = self._selected_assets(db, ids)
-            validate_timeline(timeline, assets, allow_empty=True)
+            validate_timeline(timeline, assets, allow_empty=True, voice_directory=self.voice_directory)
             db.execute('INSERT OR REPLACE INTO project VALUES (1,?,?)',
                        (json.dumps(list(assets)), json.dumps(timeline, allow_nan=False)))
 
@@ -140,6 +141,13 @@ class ProjectStore:
                 # A player on Windows can hold a file until it releases its source.
                 if path.parent != self.directory or path.stem != ident:
                     continue
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logs.event('runtime', 'cached_file_busy', error_type=type(exc).__name__)
+        # A new draft also drops derived files from disabled effects and undo history.
+        for path in self.voice_directory.glob('*.wav'):
+            if re.fullmatch('[0-9a-f]{64}', path.stem):
                 try:
                     path.unlink(missing_ok=True)
                 except OSError as exc:

@@ -7,6 +7,7 @@
   <title>烽火剪辑 · 混剪工作台</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
+  <script defer src="/clip-groups.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -52,25 +53,28 @@
     <section class="panel inspector" aria-labelledby="inspector-title">
       <header class="panel-head"><h2 id="inspector-title">属性</h2><span id="selection-type" class="quiet"></span></header>
       <div class="inspector-scroll">
-        <div id="unselected" class="unselected">选中轨道上的片段，即可调整裁切、速度和音量。</div>
-        <div id="clip-fields" hidden>
-          <h3 id="selected-name"></h3>
-          <div class="pair">
-            <label>入点（秒）<input id="trim-start" type="number" min="0" step="any"></label>
-            <label>出点（秒）<input id="trim-end" type="number" min="0" step="any"></label>
+        <div class="selection-fields">
+          <div id="unselected" class="unselected">点选片段可调整属性。按住 Ctrl 或 ⌘ 可逐个多选，按住 Shift 可选同轨连续片段。</div>
+          <p id="group-selection" role="status" hidden></p>
+          <div id="clip-fields" hidden>
+            <h3 id="selected-name"></h3>
+            <div class="pair">
+              <label>入点（秒）<input id="trim-start" type="number" min="0" step="any"></label>
+              <label>出点（秒）<input id="trim-end" type="number" min="0" step="any"></label>
+            </div>
+            <label class="setting">播放速度<select id="speed"><option value=".25">0.25×</option><option value=".5">0.5×</option><option value=".75">0.75×</option><option value="1">1×</option><option value="1.1">1.1×</option><option value="1.15">1.15×</option><option value="1.2">1.2×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
+            <div id="video-fields">
+              <label class="setting">动态模糊<input id="blur" type="checkbox" class="switch"></label>
+              <label class="setting">模糊强度<select id="blur-strength"><option value="light">轻度</option><option value="normal">标准</option></select></label>
+            </div>
+            <label class="setting">轨道起点（秒）<input id="offset" type="number" min="0" step="any"></label>
+            <label id="gain-field" class="setting"><span id="gain-label">原声音量</span><span class="gain"><input id="volume" aria-label="音量百分比" type="number" min="0" max="200" step="1"> %</span></label>
+            <label id="voice-field" class="setting" hidden>去人声<input id="voice-toggle" type="checkbox" class="switch"></label>
+            <label id="music-end-option" class="setting" hidden>随视频结尾停止<input id="follow-video-end" type="checkbox" class="switch"></label>
           </div>
-          <label class="setting">所在轨道<select id="clip-track"></select></label>
-          <label class="setting">播放速度<select id="speed"><option value=".25">0.25×</option><option value=".5">0.5×</option><option value=".75">0.75×</option><option value="1">1×</option><option value="1.1">1.1×</option><option value="1.15">1.15×</option><option value="1.2">1.2×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
-          <div id="video-fields">
-            <label class="setting">动态模糊<input id="blur" type="checkbox" class="switch"></label>
-            <label class="setting">模糊强度<select id="blur-strength"><option value="light">轻度</option><option value="normal">标准</option></select></label>
-          </div>
-          <label class="setting">轨道起点（秒）<input id="offset" type="number" min="0" step="any"></label>
-          <label id="gain-field" class="setting"><span id="gain-label">原声音量</span><span class="gain"><input id="volume" aria-label="音量百分比" type="number" min="0" max="200" step="1"> %</span></label>
-          <label id="voice-field" class="setting" hidden>去人声<input id="voice-toggle" type="checkbox" class="switch"></label>
-          <label id="music-end-option" class="setting" hidden>随视频结尾停止<input id="follow-video-end" type="checkbox" class="switch"></label>
+          <label id="clip-track-field" class="setting" hidden>所在轨道<select id="clip-track"></select></label>
+          <div id="voice-track-field" hidden><button id="voice-track" disabled></button></div>
         </div>
-        <div id="voice-track-field" hidden><button id="voice-track" disabled></button></div>
         <div class="project-fields">
           <h3>剪辑方案</h3>
           <details class="preset-details">
@@ -98,6 +102,8 @@
         <span class="tool-divider"></span>
         <button id="split" title="在播放头处分割（S）" disabled><span aria-hidden="true">✂</span> 分割</button>
         <button id="detach-audio" title="将所选视频的原声移到独立音轨" disabled>分离音频</button>
+        <button id="group-clips" title="按住 Ctrl 或 ⌘ 逐个点选同轨片段，按住 Shift 可选择连续片段。也可点轨道名选中整轨，再点此处编组。" disabled>编组</button>
+        <button id="ungroup-clips" title="解开所选片段组，各段留在当前位置" disabled>解组</button>
         <button id="remove" title="移除选中的片段（Delete）" disabled>移除</button>
         <span class="tool-divider"></span>
         <button id="earlier" title="视频片段前移" aria-label="视频片段前移" disabled>←</button><button id="later" title="视频片段后移" aria-label="视频片段后移" disabled>→</button>

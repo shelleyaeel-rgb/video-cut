@@ -330,7 +330,7 @@ def handler_for(app):
                 html = (RESOURCE_ROOT / 'web' / 'index.html').read_text(encoding='utf-8').replace('__SESSION_TOKEN__', app.token)
                 self.send_bytes(html.encode('utf-8'), 'text/html; charset=utf-8')
                 return
-            if parsed.path in ('/app.js', '/style.css'):
+            if parsed.path in ('/app.js', '/clip-groups.js', '/style.css'):
                 file = RESOURCE_ROOT / 'web' / parsed.path[1:]
                 self.send_bytes(file.read_bytes(), 'text/javascript; charset=utf-8' if file.suffix == '.js' else 'text/css; charset=utf-8')
                 return

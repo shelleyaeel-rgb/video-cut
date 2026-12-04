@@ -3,6 +3,7 @@
 const FPS = 30;
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 const sourceDuration = item => item.end - item.start;
+const clipFrames = item => Math.max(1, Math.round(FPS * sourceDuration(item) / (item.speed ?? 1)));
 const trackOf = item => item.track ?? 0;
 const trackField = kind => kind === 'clips' ? 'video_tracks' : 'audio_tracks';
 const trackCount = (timeline, kind) => timeline[trackField(kind)] ?? 1;
@@ -29,7 +30,7 @@ function videoLayout(timeline) {
   let total = 0;
   for (const [index, item] of timeline.clips.entries()) {
     const track = trackOf(item);
-    const frames = Math.max(1, Math.round(FPS * sourceDuration(item) / item.speed));
+    const frames = clipFrames(item);
     const previous = lastOnTrack.get(track);
     const overlap = previous && item.offset === undefined ? Math.min(Math.floor(previous.frames / 2), Math.floor(frames / 2),
       Math.round((item.transition_in ?? timeline.transition) * FPS)) : 0;
@@ -51,19 +52,60 @@ function videoLayout(timeline) {
   return {entries, duration: total / FPS, pictureDuration};
 }
 
+// Remember the original cut even if the picture is later moved or deleted.
+function audioOrigin(entry) {
+  const start = entry.endFrame - entry.frames;
+  return {track: entry.track, source_start: entry.item.start, start_frame: start,
+    join_frame: start + Math.round(entry.overlap * FPS), end_frame: entry.endFrame};
+}
+
+function renumberAudioOrigins(music, removedTrack) {
+  // Keep sounds from a deleted video track together under an unused track ID.
+  const retired = music.reduce((min, audio) => Math.min(min, audio.video_origin?.track ?? 0), 0) - 1;
+  for (const audio of music) {
+    const origin = audio.video_origin;
+    if (origin && origin.track >= removedTrack) {
+      audio.video_origin = {...origin, track: origin.track === removedTrack ? retired : origin.track - 1};
+    }
+  }
+}
+
+function displacementFrames(audio) {
+  const origin = audio.video_origin;
+  const trimmed = (audio.start - origin.source_start) / (audio.speed ?? 1);
+  return Math.round((audio.offset - trimmed) * FPS) - origin.start_frame;
+}
+
+function audioConflict(first, second) {
+  if (first.offset + audioLength(first) <= second.offset + 0.000001 ||
+      second.offset + audioLength(second) <= first.offset + 0.000001) return false;
+  if (!first.video_origin || !second.video_origin || first.offset === second.offset) return true;
+  if (first.video_origin.start_frame > second.video_origin.start_frame) [first, second] = [second, first];
+  const left = first.video_origin, right = second.video_origin;
+  if (left.track !== right.track || left.start_frame === right.start_frame ||
+      (left.end_frame !== right.join_frame && left.end_frame !== right.start_frame)) return true;
+  // A split keeps its source position within the dissolve. Moving either sound
+  // independently or extending it past the original cut creates a real overlap.
+  const shift = displacementFrames(first);
+  if (shift !== displacementFrames(second)) return true;
+  return Math.round(first.offset * FPS) + clipFrames(first) > left.end_frame + shift ||
+    Math.round(second.offset * FPS) < right.start_frame + shift;
+}
+
 function musicLayout(music, pictureDuration = Infinity) {
   const tracks = new Map();
   const entries = music.map((item, index) => ({item, index, track: trackOf(item), start: item.offset, end: item.offset + audioLength(item)}));
   for (const entry of [...entries].sort((a, b) => a.start - b.start)) {
     entry.audibleEnd = entry.item.follow_video_end ? Math.min(pictureDuration, entry.end) : entry.end;
     if (!tracks.has(entry.track)) tracks.set(entry.track, []);
-    const rowEnds = tracks.get(entry.track);
-    let row = rowEnds.findIndex(end => end <= entry.start + 0.000001);
-    if (row === -1) row = rowEnds.length;
+    const rows = tracks.get(entry.track);
+    let row = rows.findIndex(active => active.every(other => !audioConflict(other.item, entry.item)));
+    if (row === -1) row = rows.length;
     entry.row = row;
-    rowEnds[row] = entry.end;
+    rows[row] = (rows[row] || []).filter(other => other.end > entry.start);
+    rows[row].push(entry);
   }
-  const rowsByTrack = new Map([...tracks].map(([track, ends]) => [track, ends.length]));
+  const rowsByTrack = new Map([...tracks].map(([track, rows]) => [track, rows.length]));
   return {entries, rowsByTrack, rows: Math.max(1, ...rowsByTrack.values())};
 }
 
@@ -110,7 +152,7 @@ function restoreTimeline(saved, assets, preset) {
   // Drafts predating named presets rendered omitted speeds at full speed.
   const speed = saved.preset === 'default' || saved.preset === preset.id ? defaults.speed : 1;
   const bounds = item => ({start: 0, end: assets.get(item.asset_id).duration});
-  return {
+  const timeline = {
     transition: defaults.transition,
     fade_out: defaults.fade_out,
     ...saved,
@@ -118,6 +160,16 @@ function restoreTimeline(saved, assets, preset) {
       blur_strength: defaults.blur_strength, volume: defaults.video_volume, ...item})),
     music: (saved.music || []).map(item => ({...bounds(item), offset: 0, volume: defaults.music_volume, ...item})),
   };
+  const legacyAudio = timeline.music.filter(audio => !audio.video_origin && assets.get(audio.asset_id).kind === 'video');
+  if (legacyAudio.length) {
+    const detached = videoLayout(timeline).entries.filter(entry => entry.item.audio_detached);
+    for (const audio of legacyAudio) {
+      const matches = detached.filter(({item, start}) => item.asset_id === audio.asset_id && start === audio.offset &&
+        item.start === audio.start && item.end === audio.end && item.speed === (audio.speed ?? 1));
+      if (matches.length === 1) audio.video_origin = audioOrigin(matches[0]);
+    }
+  }
+  return timeline;
 }
 
 function newItem(asset, timeline, preset, track = 0) {
@@ -135,16 +187,16 @@ function detachAudio(timeline, index, preferredTrack = 0) {
   if (!entry || entry.item.audio_detached) return null;
   const {item, start, end} = entry;
   enableTracks(timeline);
-  const occupied = new Set(musicLayout(timeline.music).entries
-    .filter(audio => audio.end > start && audio.start < end).map(audio => audio.track));
+  const audio = {asset_id: item.asset_id, start: item.start, end: item.end, speed: item.speed,
+    volume: item.volume, offset: start, video_origin: audioOrigin(entry)};
+  const occupied = new Set(timeline.music.filter(other => audioConflict(other, audio)).map(trackOf));
   let track = preferredTrack;
   if (occupied.has(track)) {
     track = 0;
     while (occupied.has(track)) track++;
   }
   timeline.audio_tracks = Math.max(timeline.audio_tracks, track + 1);
-  const audio = {asset_id: item.asset_id, start: item.start, end: item.end, speed: item.speed,
-    volume: item.volume, offset: start, track};
+  audio.track = track;
   const incoming = entry.overlap, outgoing = entry.next?.overlap ?? 0;
   if (incoming || outgoing) {
     const points = [];
@@ -283,6 +335,8 @@ function dropOnTrack(timeline, kind, item, number, pointer, grab = 0, previous =
 
 function mountEditor() {
   const $ = id => document.getElementById(id);
+  const {groupItems, ungroupItems, groupIndexes, moveGroup, dropItem, removeItems, captureGroupGaps, restoreGroupGaps} =
+    ClipGroups.createClipGroups({videoLayout, dropOnTrack, trackOf, FPS});
   const token = document.querySelector('meta[name="session-token"]').content;
   const assets = new Map();
   let defaultPreset;
@@ -407,6 +461,33 @@ function mountEditor() {
     return saving;
   }
   function selection() {return selected && timeline[selected.track][selected.index];}
+  function singleSelection() {
+    const item = selection();
+    return selected?.indexes || item?.group_id ? null : item;
+  }
+  function trackEntries(track, number) {
+    const entries = (track === 'clips' ? layout : music).entries;
+    return entries.filter(entry => entry.track === number).sort((a, b) => a.start - b.start);
+  }
+  function selectedIndexes() {
+    if (!selected) return [];
+    if (selected.indexes) return selected.indexes;
+    const id = selection().group_id;
+    return id ? groupIndexes(timeline, selected.track, id) : [selected.index];
+  }
+  function groupingSelection() {
+    const track = selected?.track ?? focusedTrack;
+    if (!track) return {indexes: []};
+    const number = selected ? trackOf(selection()) : targets[track];
+    const indexes = selected ? selectedIndexes() : trackEntries(track, number).map(entry => entry.index);
+    const items = timeline[track], id = items[indexes[0]]?.group_id;
+    const group = id && indexes.every(index => items[index].group_id === id) ? id : null;
+    return {track, number, indexes, group};
+  }
+  function groupStart(track, id) {
+    const entries = track === 'clips' ? layout.entries : music.entries;
+    return Math.min(...groupIndexes(timeline, track, id).map(index => entries[index].start));
+  }
   function entryForSelection() {
     return selected && (selected.track === 'clips' ? layout : music).entries[selected.index];
   }
@@ -482,7 +563,7 @@ function mountEditor() {
     $('current').textContent = clock(position);
     $('scrub').value = position;
     $('playhead').style.left = (position * scale) + 'px';
-    const item = selection(), entry = entryForSelection();
+    const item = singleSelection(), entry = entryForSelection();
     const video = selected?.track === 'clips';
     $('split').disabled = !item || !splitPoint(item, entry, position, video, entry.next);
     $('split').title = $('split').disabled ? '将播放头移到所选片段内，并为两端的转场留出空间' : '在播放头处分割（S）';
@@ -535,7 +616,7 @@ function mountEditor() {
     revision++;
   }
   function snapshot() {
-    return {timeline: structuredClone(timeline), selected: selected && {...selected}, targets: {...targets}, focusedTrack, position};
+    return {timeline: structuredClone(timeline), selected: structuredClone(selected), targets: {...targets}, focusedTrack, position};
   }
   function finishChange() {
     layout = videoLayout(timeline);
@@ -551,6 +632,13 @@ function mountEditor() {
     invalidate();
     action();
     finishChange();
+  }
+  function editVideoTiming(action) {
+    change(() => {
+      const gaps = captureGroupGaps(timeline);
+      action();
+      restoreGroupGaps(timeline, gaps);
+    });
   }
   function travelHistory(from, to) {
     if (!from.length || resetting) return;
@@ -596,7 +684,7 @@ function mountEditor() {
     number = clamp(number ?? targets[track], 0, trackCount(timeline, track) - 1);
     const item = newItem(asset, timeline, defaultPreset, number);
     const index = pointer === undefined ? timeline[track].push(item) - 1
-      : dropOnTrack(timeline, track, item, number, pointer, 0, previous);
+      : dropItem(timeline, track, item, number, pointer, 0, previous);
     targets[track] = number;
     selected = {track, index};
     return item;
@@ -635,11 +723,28 @@ function mountEditor() {
     select.value = option.value;
   }
   function renderInspector() {
-    const item = selection();
+    const item = singleSelection();
+    const {track, number, indexes, group} = groupingSelection();
     const video = selected?.track === 'clips';
-    $('unselected').hidden = Boolean(item);
+    const summary = $('group-selection');
+    summary.hidden = !!item || !track;
+    if (!summary.hidden) {
+      const name = trackName(track, number), count = indexes.length;
+      if (group) summary.textContent = name + ' · 已编组 ' + count + ' 段。拖动任一段可移动整组，解组后可分别修改。';
+      else if (!selected) summary.textContent = name + ' 共有 ' + count + ' 段。' + (count > 1 ? '点“编组”可将整条轨道的片段编为一组。' : '');
+      else summary.textContent = name + ' · 已选 ' + count + ' 段。点“编组”后可一起移动。';
+    }
+    $('unselected').hidden = !!track;
     $('clip-fields').hidden = !item;
-    $('selection-type').textContent = item ? (video ? (item.audio_detached ? '原声已分离' : '视频片段') : '音频片段') : '';
+    $('selection-type').textContent = item ? (video ? (item.audio_detached ? '原声已分离' : '视频片段') : '音频片段')
+      : group ? '片段组' : selected ? '多选' : '';
+    $('clip-track-field').hidden = !selected || (!item && !group);
+    if (!$('clip-track-field').hidden) {
+      const choices = $('clip-track');
+      choices.replaceChildren();
+      for (let i = 0; i < trackCount(timeline, track); i++) choices.add(new Option(trackName(track, i), String(i)));
+      choices.value = String(number);
+    }
     $('transition').disabled = !ready;
     setChoice('transition', timeline.transition, '叠化 · ' + timeline.transition + ' 秒');
     setChoice('fade-out', timeline.fade_out, timeline.fade_out + ' 秒');
@@ -648,12 +753,6 @@ function mountEditor() {
     const asset = assets.get(item.asset_id);
     $('selected-name').textContent = asset.name;
     $('video-fields').hidden = !video;
-    const choices = $('clip-track');
-    choices.replaceChildren();
-    for (let i = 0; i < trackCount(timeline, selected.track); i++) {
-      choices.add(new Option(trackName(selected.track, i), String(i)));
-    }
-    choices.value = String(trackOf(item));
     $('offset').value = Number(entryForSelection().start.toFixed(6));
     $('offset').title = video ? '指定起点后，该片段直接切入。清空可恢复自动衔接。' : '音频在时间线上的开始位置';
     $('music-end-option').hidden = video;
@@ -732,7 +831,7 @@ function mountEditor() {
     if (items.length) restoreOriginals(items);
   }
   function editNumber(id, key, min, max, factor = 1) {
-    const item = selection(), input = $(id);
+    const item = singleSelection(), input = $(id);
     if (!item) return;
     const value = input.valueAsNumber * factor;
     const asset = assets.get(item.asset_id);
@@ -748,10 +847,14 @@ function mountEditor() {
       if (activeJob) {notice('请等待当前任务完成后再延长已去人声的片段。'); return;}
       return startVoice(voiceTargets([item], {[key]: value}));
     }
-    change(() => {item[key] = value;});
+    const edit = selected.track === 'clips' && (key === 'start' || key === 'end') ? editVideoTiming : change;
+    edit(() => {item[key] = value;});
   }
   function renderControls() {
-    const item = selection(), video = selected?.track === 'clips';
+    const item = singleSelection(), video = item && selected.track === 'clips';
+    const {indexes, group} = groupingSelection();
+    $('group-clips').disabled = !ready || resetting || indexes.length < 2 || !!group;
+    $('ungroup-clips').disabled = !ready || resetting || !group;
     const audioSelected = item && !video && assets.get(item.asset_id)?.has_audio;
     $('voice-field').hidden = !audioSelected;
     $('voice-toggle').checked = !!item?.voice_effect;
@@ -773,7 +876,7 @@ function mountEditor() {
         clip.speed === defaultPreset.speed && clip.blur === defaultPreset.blur &&
         clip.blur_strength === defaultPreset.blur_strength && !(clip.transition_in > 0)));
     $('export').disabled = $('preview').disabled = !layout.duration || !!activeJob || importing;
-    $('remove').disabled = !item;
+    $('remove').disabled = !selected;
     $('detach-audio').disabled = !video || !item || item.audio_detached || !assets.get(item.asset_id).has_audio;
     $('earlier').disabled = !video || !layout.entries.some(e => e.index < selected.index && e.track === trackOf(item));
     $('later').disabled = !video || !entryForSelection().next;
@@ -787,11 +890,49 @@ function mountEditor() {
   function atLane(event) {
     return Math.max(0, (event.clientX - $('track-content').getBoundingClientRect().left) / scale);
   }
-  function selectItem(track, index, time) {
-    selected = {track, index};
-    targets[track] = trackOf(timeline[track][index]);
-    if (time !== undefined) seek(time);
+  function selectItem(track, index, time, event) {
+    const items = timeline[track], number = trackOf(items[index]);
+    const toggle = event.ctrlKey || event.metaKey;
+    if ((toggle || event.shiftKey) && selected?.track === track && trackOf(selection()) === number) {
+      const members = i => items[i].group_id ? groupIndexes(timeline, track, items[i].group_id) : [i];
+      let anchor = selected.anchor ?? selected.index;
+      let indexes;
+      if (event.shiftKey) {
+        const order = trackEntries(track, number).map(entry => entry.index);
+        const a = order.indexOf(anchor), b = order.indexOf(index);
+        indexes = new Set(toggle ? selectedIndexes() : []);
+        for (const i of order.slice(Math.min(a, b), Math.max(a, b) + 1)) {
+          for (const member of members(i)) indexes.add(member);
+        }
+      } else {
+        indexes = new Set(selectedIndexes());
+        const remove = indexes.has(index);
+        for (const i of members(index)) {
+          if (remove) indexes.delete(i);
+          else indexes.add(i);
+        }
+        anchor = indexes.has(index) ? index : [...indexes][0];
+      }
+      const picked = [...indexes];
+      selected = picked.length ? {track, index: indexes.has(index) ? index : picked[0], anchor} : null;
+      const group = picked.length && items[picked[0]].group_id;
+      if (picked.length > 1 && !(group && picked.every(i => items[i].group_id === group))) selected.indexes = picked;
+    } else selected = {track, index};
+    focusedTrack = null;
+    targets[track] = number;
+    if (!toggle && !event.shiftKey && time !== undefined) seek(time);
     renderInspector(); renderControls(); renderTracks(); setPosition(position);
+  }
+  function changeGroup(ungroup) {
+    const {track, indexes, group} = groupingSelection();
+    if (ungroup ? !group : indexes.length < 2 || !!group) return;
+    change(() => {
+      const index = selected?.index ?? indexes[0];
+      if (ungroup) ungroupItems(timeline, track, group);
+      else groupItems(timeline, track, indexes);
+      selected = {track, index};
+      focusedTrack = null;
+    });
   }
   function focusTrack(track, number) {
     if (!ready || resetting) return;
@@ -815,6 +956,7 @@ function mountEditor() {
       for (const item of timeline[track]) {
         if (trackOf(item) > number) item.track--;
       }
+      if (track === 'clips') renumberAudioOrigins(timeline.music, number);
       if (targets[track] >= number) targets[track] = Math.max(0, targets[track] - 1);
     });
   }
@@ -868,6 +1010,7 @@ function mountEditor() {
       label.style.left = second * scale + 'px'; ruler.append(label);
     }
     $('track-labels').replaceChildren();
+    const marked = new Set(selectedIndexes());
     let order = 0;
     for (const track of ['clips', 'music']) {
       const video = track === 'clips', count = trackCount(timeline, track);
@@ -876,14 +1019,16 @@ function mountEditor() {
       for (let i = 0; i < count; i++) {
         const number = video ? count - i - 1 : i;
         const entries = groups[number];
+        // Paint the incoming sound on top of its dissolve, in either detach order.
+        if (!video) entries.sort((a, b) => a.start - b.start);
         const lane = laneFor(track, number, order++, entries);
-        drawLane(lane, entries, track, number);
+        drawLane(lane, entries, track, number, marked);
       }
     }
     while ($('lanes').children.length > order) $('lanes').lastElementChild.remove();
     $('playhead').style.left = position * scale + 'px';
   }
-  function drawLane(lane, entries, track, number) {
+  function drawLane(lane, entries, track, number, marked) {
     const video = track === 'clips';
     if (!entries.length) {
       lane.replaceChildren();
@@ -901,13 +1046,14 @@ function mountEditor() {
     while (lane.children.length > entries.length) lane.lastElementChild.remove();
     entries.forEach((entry, slot) => {
       const {item, index} = entry, asset = assets.get(item.asset_id);
-      const chosen = selected?.track === track && selected.index === index;
+      const chosen = selected?.track === track && marked.has(index);
       // Keep the button under the pointer when an inspector edit commits on blur.
       const clip = lane.children[slot] || element('button');
-      clip.className = 'clip ' + (video ? 'video' : 'audio') + (chosen ? ' selected' : '');
+      clip.className = 'clip ' + (video ? 'video' : 'audio') + (item.group_id ? ' grouped' : '')
+        + (chosen ? (selected.indexes ? ' multi-selected' : ' selected') : '');
       clip.replaceChildren();
       clip.setAttribute('aria-pressed', String(chosen));
-      clip.title = asset.name + ' · ' + clock(entry.start) + ' — ' + clock(entry.end);
+      clip.title = asset.name + ' · ' + clock(entry.start) + ' — ' + clock(entry.end) + (item.group_id ? ' · 已编组' : '');
       clip.style.left = entry.start * scale + 'px';
       clip.style.width = Math.max(2, (entry.end - entry.start) * scale) + 'px';
       if (!video) clip.style.top = (7 + entry.row * 64) + 'px';
@@ -923,10 +1069,16 @@ function mountEditor() {
       text.append(element('strong', '', asset.name), element('small', '', details));
       clip.append(text);
       clip.draggable = true;
-      clip.ondragstart = event => writeDrag(event, {track, index, grab: atLane(event) - entry.start});
+      clip.ondragstart = event => {
+        if (chosen && selected.indexes) {
+          event.preventDefault(); notice('点“编组”后可以一起拖动所选片段。'); return;
+        }
+        const start = item.group_id ? groupStart(track, item.group_id) : entry.start;
+        writeDrag(event, {track, index, grab: atLane(event) - start});
+      };
       clip.onclick = event => {
         event.stopPropagation();
-        selectItem(track, index, event.detail ? atLane(event) : entry.start);
+        selectItem(track, index, event.detail ? atLane(event) : entry.start, event);
       };
       if (!clip.parentElement) lane.append(clip);
     });
@@ -942,12 +1094,19 @@ function mountEditor() {
     setPosition(position, true);
   }
   function moveSelected(step) {
-    if (selected?.track !== 'clips') return;
+    if (selected?.track !== 'clips' || !singleSelection()) return;
     const index = selected.index, item = selection();
     const onTrack = layout.entries.filter(entry => entry.track === trackOf(item));
     const neighbor = onTrack[onTrack.indexOf(entryForSelection()) + step];
     if (!neighbor) return;
     const target = neighbor.index;
+    if (onTrack.some(entry => entry.item.group_id)) {
+      const members = neighbor.item.group_id ? onTrack.filter(entry => entry.item.group_id === neighbor.item.group_id) : [neighbor];
+      const pointer = step < 0 ? members[0].start : members.at(-1).end - 0.5 / FPS;
+      change(() => {selected = {track: 'clips', index: dropItem(timeline, 'clips', item, neighbor.track, pointer)};});
+      seek(entryForSelection().start);
+      return;
+    }
     change(() => {
       // Explicit starts belong to the editing slots when changing the clip order.
       const offset = item.offset;
@@ -956,7 +1115,7 @@ function mountEditor() {
       if (offset === undefined) delete neighbor.item.offset;
       else neighbor.item.offset = offset;
       [timeline.clips[index], timeline.clips[target]] = [timeline.clips[target], item];
-      selected.index = target;
+      selected = {track: 'clips', index: target};
     });
     seek(layout.entries[target].start);
   }
@@ -964,16 +1123,19 @@ function mountEditor() {
     if (!selection()) return;
     change(() => {
       const track = timeline[selected.track];
-      track.splice(selected.index, 1);
+      const indexes = [...selectedIndexes()].sort((a, b) => b - a);
+      removeItems(timeline, selected.track, indexes);
       const remaining = track.map((item, index) => ({item, index})).filter(e => trackOf(e.item) === targets[selected.track]);
-      const next = remaining.find(e => e.index >= selected.index) || remaining.at(-1);
-      if (next) selected.index = next.index;
-      else selected = null;
+      const next = remaining.find(e => e.index >= indexes.at(-1)) || remaining.at(-1);
+      selected = next ? {track: selected.track, index: next.index} : null;
     });
   }
   function splitSelected() {
     if ($('split').disabled) return;
-    change(() => {if (splitItem(timeline, selected.track, selected.index, position)) selected.index++;});
+    change(() => {
+      const {track, index} = selected;
+      if (splitItem(timeline, track, index, position)) selected = {track, index: index + 1};
+    });
   }
   function separateSelected() {
     if ($('detach-audio').disabled) return;
@@ -984,17 +1146,22 @@ function mountEditor() {
     });
   }
   function setClipTrack(number) {
+    if (!selected || selected.indexes) return;
     const item = selection(), {track} = selected, start = entryForSelection().start;
     if (trackOf(item) === number) return;
     change(() => {
-      if (track === 'music') {
+      if (item.group_id) {
+        moveGroup(timeline, track, item.group_id, number, groupStart(track, item.group_id), 0);
+        selected = {track, index: timeline[track].indexOf(item)};
+      } else if (track === 'music') {
         item.track = number;
-        targets.music = number;
+      } else if (timeline.clips.some(clip => clip.group_id && (trackOf(clip) === number || trackOf(clip) === trackOf(item)))) {
+        selected = {track, index: dropItem(timeline, track, item, number, start)};
       } else {
         const before = layout.entries.find(e => e.track === number && e.start >= start);
-        selected.index = placeVideo(timeline.clips, item, number, before, start);
-        targets.clips = number;
+        selected = {track, index: placeVideo(timeline.clips, item, number, before, start)};
       }
+      targets[track] = number;
     });
     seek(entryForSelection().start);
   }
@@ -1002,7 +1169,7 @@ function mountEditor() {
     const item = selection();
     if (selected?.track !== 'clips') return editNumber('offset', 'offset', 0, Infinity);
     if (!$('offset').value && !$('offset').validity.badInput) {
-      change(() => {delete item.offset;});
+      editVideoTiming(() => {delete item.offset;});
       return;
     }
     const value = $('offset').valueAsNumber;
@@ -1012,7 +1179,7 @@ function mountEditor() {
       renderInspector();
       return;
     }
-    change(() => {item.offset = value;});
+    editVideoTiming(() => {item.offset = value;});
     seek(entryForSelection().start);
   }
   function handleDrop(event, track, number) {
@@ -1029,8 +1196,12 @@ function mountEditor() {
     if (!asset && !timeline[track][drag.index]) return;
     change(() => {
       const item = asset ? newItem(asset, timeline, defaultPreset, number) : timeline[track][drag.index];
-      selected = {track, index: dropOnTrack(timeline, track, item, number, pointer, drag.grab)};
+      if (item.group_id) {
+        moveGroup(timeline, track, item.group_id, number, pointer, drag.grab);
+        selected = {track, index: timeline[track].indexOf(item)};
+      } else selected = {track, index: dropItem(timeline, track, item, number, pointer, drag.grab)};
       targets[track] = number;
+      focusedTrack = null;
     });
     seek(entryForSelection().start);
   }
@@ -1259,6 +1430,8 @@ function mountEditor() {
   on('remove', 'click', removeSelected);
   on('split', 'click', splitSelected);
   on('detach-audio', 'click', separateSelected);
+  on('group-clips', 'click', () => changeGroup(false));
+  on('ungroup-clips', 'click', () => changeGroup(true));
   on('add-video-track', 'click', () => addTrack('clips'));
   on('add-audio-track', 'click', () => addTrack('music'));
   on('clip-track', 'change', () => setClipTrack(Number($('clip-track').value)));
@@ -1278,12 +1451,15 @@ function mountEditor() {
     enableTracks(timeline);
     selection().follow_video_end = $('follow-video-end').checked;
   }));
-  on('speed', 'change', () => change(() => {selection().speed = Number($('speed').value);}));
+  on('speed', 'change', () => {
+    const edit = selected.track === 'clips' ? editVideoTiming : change;
+    edit(() => {selection().speed = Number($('speed').value);});
+  });
   on('blur', 'change', () => change(() => {selection().blur = $('blur').checked;}));
   on('blur-strength', 'change', () => change(() => {selection().blur_strength = $('blur-strength').value;}));
-  on('transition', 'change', () => change(() => {timeline.transition = Number($('transition').value);}));
+  on('transition', 'change', () => editVideoTiming(() => {timeline.transition = Number($('transition').value);}));
   on('fade-out', 'change', () => change(() => {timeline.fade_out = Number($('fade-out').value);}));
-  on('apply-preset', 'click', () => change(() => applyDefaultEffects(timeline, defaultPreset)));
+  on('apply-preset', 'click', () => editVideoTiming(() => applyDefaultEffects(timeline, defaultPreset)));
   on('preview', 'click', () => beginJob('preview'));
   on('export', 'click', () => beginJob('export'));
   on('cancel', 'click', async () => {

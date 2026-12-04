@@ -222,6 +222,89 @@ test('audio tails extend new drafts, legacy music stays capped, and fractional-s
   assert.equal(videoLayout(timeline).duration, original);
 });
 
+test('detaching three consecutive clips in either order keeps their dissolves on one visible audio lane', () => {
+  for (const order of [[0, 1, 2], [2, 1, 0]]) {
+    const clips = [0.3, 0.6, 0.9].map(volume => clip(2.3, {speed: 1.15, volume}));
+    const timeline = {...project(clips), video_tracks: 1, audio_tracks: 1};
+    const pictures = videoLayout(timeline);
+    const mix = time => previewSources(pictures.entries, musicLayout(timeline.music).entries, time)
+      .reduce((sum, source) => sum + source.gain, 0);
+    const midpoints = pictures.entries.slice(1).map(e => e.start + e.overlap / 2);
+    const original = midpoints.map(mix);
+    for (const index of order) detachAudio(timeline, index);
+    assert.equal(timeline.audio_tracks, 1);
+    const sound = musicLayout(timeline.music);
+    assert.deepEqual(sound.entries.map(e => [e.track, e.row]), [[0, 0], [0, 0], [0, 0]]);
+    assert.deepEqual(sound.entries.map(e => e.start), order.map(index => pictures.entries[index].start));
+    midpoints.forEach((time, i) => assert.ok(Math.abs(mix(time) - original[i]) < 1e-10));
+  }
+});
+
+test('hard cuts at fractional playback speeds share a lane despite subframe source audio tails', () => {
+  const timeline = {...project([clip(2, {speed: 1.15}), clip(2, {speed: 1.15})]), transition: 0};
+  const pictures = videoLayout(timeline).entries;
+  assert.equal(pictures[1].start, pictures[0].end);
+  for (const index of [1, 0]) detachAudio(timeline, index);
+  const sound = musicLayout(timeline.music);
+  assert.deepEqual(sound.entries.map(e => [e.track, e.row]), [[0, 0], [0, 0]]);
+  assert.deepEqual(timeline.music.map(item => [item.start, item.end, item.speed]), [[0, 2, 1.15], [0, 2, 1.15]]);
+  assert.equal(timeline.audio_tracks, 1);
+});
+
+test('a half-frame source duration rounds the same way for the dissolve and its detached sound', () => {
+  const timeline = project([clip(1.15), clip(2)]);
+  assert.equal(videoLayout(timeline).entries[0].frames, 35);
+  for (const index of [1, 0]) detachAudio(timeline, index);
+  assert.equal(timeline.audio_tracks, 1);
+  assert.equal(musicLayout(timeline.music).rows, 1);
+});
+
+test('moving a pair and splitting inside its original dissolve keeps all three sounds on one row', () => {
+  const timeline = project([clip(2), clip(2)]);
+  for (const index of [0, 1]) detachAudio(timeline, index);
+  for (const audio of timeline.music) audio.offset += 3;
+  assert.ok(splitItem(timeline, 'music', 0, 4.8));
+  assert.deepEqual(musicLayout(timeline.music).entries.map(entry => entry.row), [0, 0, 0]);
+});
+
+test('when music occupies A1 each detached neighbor reuses A2, while overlapping music stays stacked', () => {
+  const score = {asset_id: 'a', start: 0, end: 8, offset: 0, volume: 0.2};
+  const overlay = {...score, offset: 1};
+  const timeline = {...project([clip(2), clip(2), clip(2)], [score, overlay]), video_tracks: 1, audio_tracks: 1};
+  for (const index of [1, 0, 2]) detachAudio(timeline, index);
+  assert.equal(timeline.audio_tracks, 2);
+  assert.deepEqual(musicLayout(timeline.music).entries.map(e => [e.track, e.row]),
+    [[0, 0], [0, 1], [1, 0], [1, 0], [1, 0]]);
+});
+
+test('overlapping sound from another video track or a manually shifted clip still needs its own lane', () => {
+  const timeline = {...project([clip(2), clip(2), clip(2, {track: 1, offset: 1.6})]), video_tracks: 2, audio_tracks: 1};
+  const first = detachAudio(timeline, 0);
+  const upper = detachAudio(timeline, 2);
+  assert.equal(timeline.music[upper].track, 1);
+  dropOnTrack(timeline, 'music', timeline.music[first], 0, 0.2);
+  const second = detachAudio(timeline, 1);
+  assert.equal(timeline.music[second].track, 2);
+  timeline.music[second].track = 0;
+  assert.equal(musicLayout(timeline.music).rowsByTrack.get(0), 2);
+});
+
+test('restored detached sounds keep their existing tracks and voice effects and can share a row when moved together', () => {
+  const clips = [clip(2, {audio_detached: true}), clip(2, {audio_detached: true})];
+  const score = {asset_id: 'a', start: 0, end: 6, offset: 0, volume: 0.35};
+  const voice_effect = {key: 'processed', start: 0, end: 2};
+  const sound = {asset_id: 'v', start: 0, end: 2, speed: 1, volume: 1, voice_effect};
+  const saved = {...project(clips, [score,
+    {...sound, track: 1, offset: 0, envelope: [[1.6, 1], [2, 0]]},
+    {...sound, track: 2, offset: 1.6, envelope: [[0, 0], [0.4, 1]]}]), video_tracks: 1, audio_tracks: 3};
+  const timeline = restoreTimeline(saved, assets, preset);
+  assert.deepEqual(timeline.music.slice(1).map(item => item.track), [1, 2]);
+  timeline.music[2].track = 1;
+  assert.deepEqual(musicLayout(timeline.music).entries.map(e => [e.track, e.row]), [[0, 0], [1, 0], [1, 0]]);
+  assert.deepEqual(timeline.music.slice(1).map(item => item.voice_effect), [voice_effect, voice_effect]);
+  assert.deepEqual(timeline.music.slice(1).map(item => item.envelope), saved.music.slice(1).map(item => item.envelope));
+});
+
 test('separating legacy video leaves a long backing track capped even after new audio extends the project', () => {
   const bgm = {asset_id: 'a', start: 0, end: 60, offset: 0, volume: 0.35};
   const timeline = project([clip(2)], [bgm]);

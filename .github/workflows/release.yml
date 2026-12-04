@@ -47,7 +47,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest -v tests.test_audio_model tests.test_voice_effect
       - name: Test frontend
-        run: node --test tests/test_frontend.cjs
+        run: node --test tests/test_frontend.cjs tests/test_clip_groups.cjs
       - name: Build, verify frozen executable and package update
         run: python scripts/build_windows.py
       - name: Upload build artifacts

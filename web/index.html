@@ -7,7 +7,11 @@
   <title>烽火剪辑 · 混剪工作台</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/mosaic.css">
+  <link rel="stylesheet" href="/mosaic-panel.css">
   <script defer src="/clip-groups.js"></script>
+  <script defer src="/mosaic.js"></script>
+  <script defer src="/mosaic-panel.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -40,6 +44,7 @@
       <div class="monitor-stage" id="monitor-stage">
         <div class="screen" id="screen">
           <div id="live-layers"></div><video id="rendered" playsinline preload="metadata" hidden></video>
+          <div id="mosaic-editor" hidden></div>
           <div class="screen-empty" id="screen-empty"><span class="frame-symbol" aria-hidden="true"><i></i></span><span>添加视频或音频后，在这里预览</span></div>
         </div>
       </div>
@@ -66,6 +71,33 @@
             <div id="video-fields">
               <label class="setting">动态模糊<input id="blur" type="checkbox" class="switch"></label>
               <label class="setting">模糊强度<select id="blur-strength"><option value="light">轻度</option><option value="normal">标准</option></select></label>
+              <section class="mosaic-panel" aria-labelledby="mosaic-title">
+                <div class="mosaic-heading"><h3 id="mosaic-title">局部马赛克</h3>
+                  <button id="mosaic-add" type="button" aria-label="添加马赛克">＋ 添加</button>
+                </div>
+                <div id="mosaic-list"></div>
+                <div id="mosaic-options" hidden>
+                  <label class="setting">颗粒强度 <output id="mosaic-value" for="mosaic-strength"></output>
+                    <input id="mosaic-strength" type="range" min="1" max="100" value="50" aria-label="马赛克强度">
+                  </label>
+                  <label class="setting">生效范围<select id="mosaic-scope">
+                    <option value="clip">整个片段</option><option value="range">指定时段</option>
+                  </select></label>
+                  <div id="mosaic-range" hidden>
+                    <p class="hint">从本片段开头起算，单位为秒。</p>
+                    <div class="pair">
+                      <label>开始<input id="mosaic-start" type="number" min="0" step="any"></label>
+                      <label>结束<input id="mosaic-end" type="number" min="0" step="any"></label>
+                    </div>
+                    <div class="mosaic-marks">
+                      <button id="mosaic-in" title="用当前播放头设置开始时间">设为开始</button>
+                      <button id="mosaic-out" title="用当前播放头设置结束时间">设为结束</button>
+                    </div>
+                  </div>
+                  <p id="mosaic-status" class="hint" role="status"></p>
+                  <button id="mosaic-copy">复制到其他片段…</button>
+                </div>
+              </section>
             </div>
             <label class="setting">轨道起点（秒）<input id="offset" type="number" min="0" step="any"></label>
             <label id="gain-field" class="setting"><span id="gain-label">原声音量</span><span class="gain"><input id="volume" aria-label="音量百分比" type="number" min="0" max="200" step="1"> %</span></label>
@@ -123,6 +155,15 @@
   <div id="job-bar" class="job-bar" role="status" hidden><span id="job-label"></span><progress id="job-progress" max="100"></progress><button id="cancel">取消</button></div>
   <div id="export-result" class="job-bar result" hidden><strong>成片已导出</strong><span id="output-path"></span><a id="download" download="混剪.mp4">下载 MP4 ↓</a><button id="open-output">打开文件夹</button></div>
 </main>
+<dialog id="mosaic-dialog" aria-labelledby="mosaic-copy-title">
+  <header class="panel-head"><h2 id="mosaic-copy-title">复制马赛克</h2><button id="mosaic-close" aria-label="取消复制">×</button></header>
+  <div class="dialog-body">
+    <p class="hint">将当前区域的位置和强度复制到目标片段，整段开启。已有区域会保留。</p>
+    <div class="dialog-actions"><button id="mosaic-track">选择同轨</button><button id="mosaic-all">全选</button><button id="mosaic-none">清空选择</button></div>
+    <div id="mosaic-targets"></div>
+    <div class="dialog-actions"><button id="mosaic-cancel">取消</button><button id="mosaic-apply" class="primary">复制</button></div>
+  </div>
+</dialog>
 <dialog id="settings-dialog">
   <header class="panel-head"><h2>应用设置</h2><button id="close-settings" aria-label="关闭设置">×</button></header>
   <div class="dialog-body"><h3>烽火剪辑 <span id="version" class="quiet"></span></h3><p id="update-info" class="hint" role="status"></p>

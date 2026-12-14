@@ -1,0 +1,31 @@
+.mosaic-panel{border-block:1px solid var(--line);margin:12px 0;padding:8px 0}
+.mosaic-heading,.mosaic-row,.mosaic-marks{display:flex;align-items:center;gap:5px}
+.mosaic-heading{justify-content:space-between}
+.mosaic-heading h3{font-size:12px;font-weight:550}
+.mosaic-panel button{min-height:26px;font-size:11px;padding:3px 7px}
+#mosaic-add{color:var(--violet);border-color:#534861;background:#342e40}
+#mosaic-add:hover{background:#42394f}
+#mosaic-list{display:grid;gap:3px;max-height:130px;overflow:auto}
+#mosaic-list:not(:empty){margin-top:6px}
+.mosaic-row{padding:1px 3px;border:1px solid transparent;border-radius:5px}
+.mosaic-row.active{background:#362e44;border-color:#716084}
+.mosaic-row button{background:transparent;border:0;padding:2px 5px}
+.mosaic-row .region-name{text-align:left;flex:1}
+.mosaic-row .region-remove{font-size:16px;color:var(--muted)}
+.mosaic-row .region-remove:hover{color:#fec4bf}
+.mosaic-row input{margin:0 2px}
+#mosaic-options{padding:3px 1px}
+#mosaic-options .setting{gap:5px;flex-wrap:wrap}
+#mosaic-strength{min-width:58px;width:35%;flex:1}
+#mosaic-value{font:11px var(--mono);color:var(--violet)}
+#mosaic-range .pair{margin:6px 0}
+.mosaic-marks button{flex:1}
+#mosaic-status{margin:7px 0;color:var(--violet)}
+#mosaic-copy{width:100%}
+#mosaic-dialog .dialog-actions{margin-top:12px}
+#mosaic-targets{max-height:45vh;overflow:auto;margin:12px 0;padding:5px 0;border-block:1px solid var(--line)}
+#mosaic-targets label{display:flex;align-items:center;gap:7px;font-size:12px;padding:6px 4px;cursor:pointer;overflow-wrap:anywhere}
+#mosaic-targets label:hover{background:#302b39}
+#mosaic-targets input{flex:none}
+#mosaic-targets small{font:11px var(--mono);color:var(--violet);white-space:nowrap}
+#mosaic-dialog .dialog-actions:last-child{justify-content:flex-end}

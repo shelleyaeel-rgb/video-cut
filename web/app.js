@@ -134,6 +134,7 @@ function splitItem(timeline, track, index, playhead) {
   if (video) {
     right.transition_in = 0;
     delete right.offset;
+    if (item.mosaics) right.mosaics = structuredClone(item.mosaics);
   }
   else right.offset += point.offset;
   timeline[track].splice(index, 1, {...item, end: point.cut}, right);
@@ -438,6 +439,21 @@ function mountEditor() {
   }
   function run(action) { return async event => {try { await action(event); } catch (error) {notice(error);} }; }
   function on(id, event, action) { $(id).addEventListener(event, run(action)); }
+  const mosaicPanel = MosaicPanel.create({
+    $, element, assets, clock, notice, fps: FPS, entries: () => layout.entries,
+    change: action => change(action, true), refresh: () => updateMedia(),
+    activate(region) {
+      pause();
+      leaveRendered();
+      const {item, start, end} = entryForSelection();
+      const sourceTime = Mosaic.frameTime(item, item.start + (position - start) * item.speed, FPS);
+      if (position < start || position >= end ||
+          (region?.start !== undefined && (sourceTime < region.start || sourceTime >= region.end))) {
+        const first = region && Mosaic.firstFrame(item, region, FPS);
+        seek(start + ((first ?? item.start) - item.start) / item.speed);
+      } else updateMedia(true);
+    },
+  });
   function saveLabel(text, saved = false) {
     $('save-state').textContent = text;
     $('save-state').classList.toggle('saved', saved);
@@ -507,7 +523,9 @@ function mountEditor() {
     if (playing) safePlay(node);
     else if (!node.paused) node.pause();
   }
+  const mosaicFrames = new WeakMap();
   function release(node) {
+    mosaicFrames.get(node)?.remove();
     node.pause();
     node.removeAttribute('src');
     node.load();
@@ -523,7 +541,15 @@ function mountEditor() {
     node = element(video ? 'video' : 'audio');
     node.preload = 'auto';
     node.playsInline = true;
-    if (video) $('live-layers').append(node);
+    if (video) {
+      $('live-layers').append(node);
+      // A paused seek finishes asynchronously, after the last animation frame.
+      const redraw = () => {
+        if (!playing && sources.get(item) === node && !renderedMode() && mosaicFrames.has(node)) updateMedia();
+      };
+      node.addEventListener('loadeddata', redraw);
+      node.addEventListener('seeked', redraw);
+    }
     sources.set(item, node);
     node.addEventListener('loadedmetadata', () => {if (sources.get(item) === node) updateMedia(true);});
     node.addEventListener('error', () => {
@@ -537,23 +563,48 @@ function mountEditor() {
     return node;
   }
   function renderedMode() {return renderedRevision === revision;}
+  function previewLayer(node, source, solo) {
+    const regions = mosaicPanel.regions(source.item);
+    const time = Mosaic.frameTime(source.item, source.sourceTime, FPS);
+    let frame = mosaicFrames.get(node);
+    if (regions?.some(region => region.enabled !== false)) {
+      if (!frame) {
+        frame = element('canvas', 'mosaic-frame');
+        mosaicFrames.set(node, frame);
+        node.after(frame);
+      }
+      node.hidden = true;
+      if (!node.seeking) Mosaic.paint(frame, node, regions, time, playing ? node.currentTime : time);
+    } else if (frame) {
+      frame.remove();
+      mosaicFrames.delete(node);
+      node.hidden = false;
+    }
+    const layer = mosaicFrames.get(node) || node;
+    layer.style.zIndex = String(source.layer);
+    layer.style.opacity = String(solo ? Number(source.item === solo) : source.opacity);
+    if (source.item === solo) mosaicPanel.sync(time);
+  }
   function updateMedia(force = false) {
     if (renderedMode()) {
       syncMedia(rendered, Math.min(position, Number.isFinite(rendered.duration) ? rendered.duration : position), 1, 1, force);
       return;
     }
     const now = clamp(position, 0, Math.max(0, layout.duration - 0.0001));
-    $('live-layers').style.opacity = String(pictureOpacity(now, layout.duration, timeline.fade_out));
+    const visible = previewSources(layout.entries, music.entries, now);
+    const solo = mosaicPanel.editing();
+    if (solo && !visible.some(source => source.item === solo)) return mosaicPanel.finish();
+    let mode = solo ? (mosaicPanel.drawing ? '拖动框选区域 · Esc 取消' : '单段打码 · Esc 完成') : '快速预览';
+    $('live-layers').style.opacity = solo ? '1' : String(pictureOpacity(now, layout.duration, timeline.fade_out));
     const live = new Set();
-    for (const source of previewSources(layout.entries, music.entries, now)) {
+    for (const source of visible) {
       const node = mediaFor(source.item, source.video);
-      if (source.video) {
-        node.style.zIndex = String(source.layer);
-        node.style.opacity = String(source.opacity);
-      }
       syncMedia(node, source.sourceTime, source.speed, source.gain, force);
+      if (source.video) previewLayer(node, source, solo);
+      if (source.video && node.error) mode = '此素材请使用渲染效果预览';
       live.add(source.item);
     }
+    if ($('monitor-mode').textContent !== mode) $('monitor-mode').textContent = mode;
     for (const [item, node] of sources) {
       if (!live.has(item)) {sources.delete(item); release(node);}
     }
@@ -584,6 +635,7 @@ function mountEditor() {
   function togglePlay() {
     if (!layout.duration) return;
     if (playing) {pause(); return;}
+    mosaicPanel.finish();
     if (position >= layout.duration - 0.001) seek(0);
     playing = true;
     epoch = performance.now() - position * 1000;
@@ -604,14 +656,17 @@ function mountEditor() {
     }
     tick = requestAnimationFrame(frame);
   }
-  function invalidate() {
-    pause();
-    clearSources();
+  function leaveRendered() {
     if (rendered.hasAttribute('src')) {rendered.removeAttribute('src'); rendered.load();}
     renderedRevision = -1;
     rendered.hidden = true;
     $('live-layers').hidden = false;
     $('monitor-mode').textContent = '快速预览';
+  }
+  function invalidate(keepSources = false) {
+    pause();
+    if (!keepSources) clearSources();
+    leaveRendered();
     $('export-result').hidden = true;
     revision++;
   }
@@ -624,12 +679,12 @@ function mountEditor() {
     render();
     void save();
   }
-  function change(action) {
+  function change(action, keepSources = false) {
     if (!ready || resetting) return;
     undoStack.push(snapshot());
     if (undoStack.length > 60) undoStack.shift();
     redoStack.length = 0;
-    invalidate();
+    invalidate(keepSources);
     action();
     finishChange();
   }
@@ -726,6 +781,7 @@ function mountEditor() {
     const item = singleSelection();
     const {track, number, indexes, group} = groupingSelection();
     const video = selected?.track === 'clips';
+    mosaicPanel.setClip(video ? item : null);
     const summary = $('group-selection');
     summary.hidden = !!item || !track;
     if (!summary.hidden) {
@@ -1065,6 +1121,7 @@ function mountEditor() {
       const text = element('span', 'clip-text');
       if (entry.overlap) text.style.marginLeft = entry.overlap * scale + 'px';
       const details = (video || item.speed ? (item.speed ?? 1) + '×  ' : '') + clock(entry.end - entry.start)
+        + (video && item.mosaics?.some(region => region.enabled !== false) ? ' · 马赛克' : '')
         + (video && item.audio_detached ? ' · 原声已分离' : '') + (!video && item.voice_effect ? ' · 已去人声' : '');
       text.append(element('strong', '', asset.name), element('small', '', details));
       clip.append(text);
@@ -1213,6 +1270,7 @@ function mountEditor() {
     $('job-progress').value = percent;
   }
   function useRendered(result) {
+    mosaicPanel.finish();
     pause(); clearSources();
     $('live-layers').hidden = true;
     renderedRevision = revision;
@@ -1268,13 +1326,15 @@ function mountEditor() {
           renderModel();
           return true;
         }
-        if (kind === 'export') {
+        if (kind === 'export' && revision === jobRevision) {
           $('output-path').textContent = job.result.output;
           $('download').href = job.result.download_url || job.result.url;
           $('export-result').hidden = false;
         }
-        if (revision === jobRevision) useRendered(job.result);
-        else if (kind === 'preview') notice('预览生成期间轨道已修改，请重新渲染当前时间线。');
+        if (revision !== jobRevision) {
+          notice(kind === 'preview' ? '预览生成期间轨道已修改，请重新渲染当前时间线。'
+            : '已导出的文件可能未包含最新的马赛克或剪辑修改，请以当前草稿重新导出。');
+        } else if (!mosaicPanel.editing()) useRendered(job.result);
         return;
       }
       if (job.state === 'cancelled') return;
@@ -1285,7 +1345,7 @@ function mountEditor() {
   async function beginJob(kind, resumed, requested) {
     const rendering = kind === 'preview' || kind === 'export';
     if (activeJob || resetting || (!resumed && rendering && !layout.duration)) return;
-    if (rendering) pause();
+    if (rendering) {mosaicPanel.finish(); pause();}
     activeJob = resumed || 'pending';
     // After a reload the current draft may already have newer edits than the job.
     const jobRevision = resumed ? -1 : revision;
@@ -1409,7 +1469,7 @@ function mountEditor() {
   on('dismiss', 'click', () => {$('notice').hidden = true;});
   on('play', 'click', togglePlay);
   on('scrub', 'input', () => seek(Number($('scrub').value)));
-  on('monitor-stage', 'click', togglePlay);
+  on('monitor-stage', 'click', () => mosaicPanel.editing() ? mosaicPanel.finish() : togglePlay());
   on('ruler', 'pointerdown', event => {
     event.currentTarget.setPointerCapture(event.pointerId);
     seek(atLane(event));
@@ -1496,6 +1556,10 @@ function mountEditor() {
     $('update-info').textContent = '应用正在退出。';
   });
   window.addEventListener('keydown', event => {
+    if ($('mosaic-dialog').open) return;
+    if (event.key === 'Delete' && event.repeat) return;
+    if (!$('settings-dialog').open && (event.key === 'Escape' || !event.target.closest('input,select,textarea')) &&
+        mosaicPanel.keydown(event)) {event.preventDefault(); return;}
     if (event.altKey || $('settings-dialog').open ||
         event.target.closest('input,select,textarea,[contenteditable="true"]')) return;
     if (event.ctrlKey || event.metaKey) {

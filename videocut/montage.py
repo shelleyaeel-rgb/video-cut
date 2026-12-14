@@ -21,6 +21,18 @@ DEFAULT_PRESET = {
 
 
 @dataclass(frozen=True)
+class Mosaic:
+    """A normalized rectangle on the visible picture, active for [first, stop)."""
+    x: float
+    y: float
+    w: float
+    h: float
+    strength: int
+    first: int
+    stop: int
+
+
+@dataclass(frozen=True)
 class Clip:
     asset: dict
     start: float
@@ -31,6 +43,7 @@ class Clip:
     frames: int
     overlap: int
     blur_strength: str = 'normal'
+    mosaics: tuple[Mosaic, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -104,6 +117,40 @@ def _integer(value, name, low, high=math.inf):
     if type(value) is not int or not low <= value <= high:
         raise ValueError(f'{name}需要填写范围内的整数。')
     return value
+
+
+def _mosaics(item, duration, start, speed, frames):
+    regions = item.get('mosaics', [])
+    if not isinstance(regions, list):
+        raise ValueError('马赛克区域需要使用列表。')
+
+    def frame(time):
+        # Find the first output frame at or beyond this source time. Ignore
+        # tiny rounding errors for cuts that lie exactly on frame boundaries.
+        return max(0, min(frames, math.ceil((time - start) * FPS / speed - 1e-8)))
+
+    active = []
+    for region in regions:
+        if not isinstance(region, dict):
+            raise ValueError('马赛克区域格式错误。')
+        x, y, w, h = (_number(region.get(key), '马赛克位置和大小', high=1) for key in ('x', 'y', 'w', 'h'))
+        if w <= 0 or h <= 0 or x >= 1 or y >= 1 or x + w > 1 + 1e-9 or y + h > 1 + 1e-9:
+            raise ValueError('马赛克区域需要位于画面内且宽高大于零。')
+        strength = _integer(region.get('strength', 50), '马赛克强度', 1, 100)
+        enabled = region.get('enabled', True)
+        if not isinstance(enabled, bool):
+            raise ValueError('马赛克需要选择开启或关闭。')
+        first, stop = 0, frames
+        if 'start' in region or 'end' in region:
+            begin = _number(region.get('start'), '马赛克开始时间', high=duration)
+            end = _number(region.get('end'), '马赛克结束时间', high=duration)
+            if end <= begin:
+                raise ValueError('马赛克结束时间需要晚于开始时间。')
+            first, stop = frame(begin), frame(end)
+        if enabled and first < stop:
+            active.append(Mosaic(x, y, w, h, strength, first, stop))
+    # A weak mask must never expose detail inside a stronger one.
+    return tuple(sorted(active, key=lambda region: region.strength))
 
 
 def _envelope(item, duration):
@@ -187,8 +234,9 @@ def validate_timeline(timeline, assets, *, allow_empty=False, voice_directory=No
             position = cursor - overlap
         if not runs or position > cursor:
             runs.append(VideoRun(position, []))
+        mosaics = _mosaics(item, asset['duration'], start, speed, frames)
         runs[-1].clips.append(Clip(asset, start, end, speed, blur, 0 if detached else volume,
-                                   frames, overlap, strength))
+                                   frames, overlap, strength, mosaics))
         ends[track] = position + frames
 
     total = max(ends.values(), default=0)
@@ -275,16 +323,47 @@ def _gain_filter(music):
     return f",aeval=exprs='val(ch)*({expression})':channel_layout=stereo"
 
 
+def _mosaic_span(origin, extent, size):
+    # Round outwards to cover whole 4:2:0 chroma samples at both edges.
+    # Tolerate floating-point noise when coordinates land on an even pixel.
+    start = min(size - 2, 2 * math.floor(origin * size / 2 + 1e-9))
+    stop = min(size, 2 * math.ceil((origin + extent) * size / 2 - 1e-9))
+    return start, max(2, stop - start)
+
+
+def _mosaic_filters(clip, index, width, height, source, timing):
+    # Match the nearest even size of force_divisible_by=2. Use the display
+    # aspect ratio after rotation and SAR correction, before adding black bars.
+    sw = clip.asset.get('display_width') or clip.asset['width']
+    sh = clip.asset.get('display_height') or clip.asset['height']
+    ratio = min(width / sw, height / sh)
+    iw, ih = (max(2, 2 * math.floor(size * ratio / 2 + .5)) for size in (sw, sh))
+    base = f'base{index}_'
+    tags = [f'mask{index}_{i}' for i in range(len(clip.mosaics))]
+    outputs = ''.join(f'[{tag}]' for tag in tags)
+    filters = [f'{source},scale={iw}:{ih},setsar=1,format=yuv420p,split={len(tags)+1}[{base}]{outputs}',
+               f'[{base}]{timing}[{base}0]']
+    # Downsample before tmix so no clear frame bleeds into a timed patch.
+    # Gate the overlays by output frame to cover holds in low/VFR footage.
+    for i, (tag, region) in enumerate(zip(tags, clip.mosaics)):
+        x, w = _mosaic_span(region.x, region.w, iw)
+        y, h = _mosaic_span(region.y, region.h, ih)
+        block = max(2, math.floor(min(iw, ih) * (.005 + region.strength * .0005) + .5))
+        cols, rows = (max(1, math.floor(size / block + .5)) for size in (w, h))
+        filters.append(f'[{tag}]crop={w}:{h}:{x}:{y},scale={cols}:{rows}:flags=area,format=yuv444p,'
+                       f'{timing},scale={w}:{h}:flags=neighbor,setsar=1[{tag}out]')
+        filters.append(f'[{base}{i}][{tag}out]overlay={x}:{y}:shortest=1:'
+                       f"enable='between(n,{region.first},{region.stop-1})'[{base}{i+1}]")
+    filters.append(f'[{base}{len(tags)}]pad={width}:{height}:(ow-iw)/2:(oh-ih)/2[v{index}]')
+    return filters
+
+
 def _clip_filters(clip, index, width, height):
     # tpad holds the last frame through frame rounding and variable-rate gaps.
     # fps fixes the time base for both sides of each dissolve.
     source_length = _seconds(clip.end - clip.start)
-    picture = [
-        f'trim=end={source_length}',
-        f'scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1',
-        f'pad={width}:{height}:(ow-iw)/2:(oh-ih)/2',
-        'setsar=1', 'format=yuv420p',
-    ]
+    source = f'[{index}:V:0]trim=end={source_length}'
+    picture = []
     if clip.blur:
         # Weight adjacent source frames before changing speed, keeping static areas sharp.
         if clip.blur_strength == 'light':
@@ -293,6 +372,13 @@ def _clip_filters(clip, index, width, height):
             picture.append("tmix=frames=3:weights='1 2 7'")
     picture += ['settb=AVTB', f'setpts=PTS/{clip.speed}', 'tpad=stop_mode=clone:stop=-1',
                 f'fps={FPS}:start_time=0', f'trim=end_frame={clip.frames}', 'setpts=N']
+    timing = ','.join(picture)
+    if clip.mosaics:
+        filters = _mosaic_filters(clip, index, width, height, source, timing)
+    else:
+        filters = [f'{source},scale={width}:{height}:force_original_aspect_ratio=decrease:'
+                   f'force_divisible_by=2:reset_sar=1,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,'
+                   f'setsar=1,format=yuv420p,{timing}[v{index}]']
     samples = clip.frames * SAMPLES_PER_FRAME
     if clip.asset.get('audio_tracks') and clip.volume:
         sound = (f'[{index}:a:0]aresample={SAMPLE_RATE}:async=1:first_pts=0,'
@@ -300,8 +386,8 @@ def _clip_filters(clip, index, width, height):
         sound += _tempo(clip.speed) + f',volume={clip.volume},apad'
     else:
         sound = f'anullsrc=r={SAMPLE_RATE}:cl=stereo'
-    return [f'[{index}:V:0]' + ','.join(picture) + f'[v{index}]',
-            f'{sound},atrim=end_sample={samples},asetpts=N/SR/TB[a{index}]']
+    filters.append(f'{sound},atrim=end_sample={samples},asetpts=N/SR/TB[a{index}]')
+    return filters
 
 
 def _join_run(run, first, args, filters, width, height):

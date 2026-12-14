@@ -1,0 +1,14 @@
+.mosaic-frame{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;pointer-events:none}
+#live-layers{isolation:isolate}
+.mosaic-editor{position:absolute;inset:0;z-index:1;pointer-events:none;touch-action:none;user-select:none}
+.mosaic-editor.editing{pointer-events:auto}
+.mosaic-surface,.mosaic-hit,.mosaic-outline{position:absolute}
+.mosaic-editor.drawing .mosaic-surface{cursor:crosshair;outline:1px dashed var(--violet);outline-offset:-1px;box-shadow:0 0 0 100vmax #0005}
+.mosaic-hit,.mosaic-outline{pointer-events:auto;cursor:move}
+.mosaic-hit:hover{outline:1px dashed var(--violet)}
+.mosaic-outline{outline:2px solid #b495ff;outline-offset:-1px;box-shadow:0 0 0 2px #251e3999,inset 0 0 0 2px #251e3999}
+.mosaic-outline.inactive{outline-style:dashed}
+.mosaic-outline i{position:absolute;display:grid;place-items:center;width:min(12px,40%);height:min(12px,40%);transform:translate(-50%,-50%)}
+.mosaic-outline i:before{content:"";width:6px;height:6px;border:1px solid #6842b7;border-radius:2px;background:#fff;box-shadow:0 0 2px #161124;pointer-events:none}
+.mosaic-editor.drawing .mosaic-outline{pointer-events:none;outline-style:solid}
+.mosaic-editor.drawing .mosaic-outline i{display:none}

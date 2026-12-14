@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/mosaic.css">
   <link rel="stylesheet" href="/mosaic-panel.css">
   <script defer src="/clip-groups.js"></script>
+  <script defer src="/asset-library.js"></script>
   <script defer src="/mosaic.js"></script>
   <script defer src="/mosaic-panel.js"></script>
   <script defer src="/app.js"></script>
@@ -36,7 +37,16 @@
         <input id="video-files" type="file" accept=".mp4,.mkv,.mov,.m4v,.avi,.webm,.ts,.mts,.m2ts" multiple hidden>
         <input id="audio-files" type="file" accept=".wav,.mp3,.aac,.flac,.ogg,.m4a,.opus,.wma,.aif,.aiff,.mp4,.mkv,.mov,.m4v,.avi,.webm,.ts,.mts,.m2ts" multiple hidden>
       </div>
-      <div class="library-sub"><span>项目素材</span><span id="import-status" role="status"></span></div>
+      <div class="library-sub"><span>项目素材</span><span id="import-status" role="status"></span>
+        <button id="clean-assets" type="button" disabled>清理未使用</button>
+      </div>
+      <template id="asset-delete-template">
+        <button type="button" class="asset-delete">
+          <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 6h18M9 6V3h6v3M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7M14 10v7"/>
+          </svg>
+        </button>
+      </template>
       <div id="assets" class="asset-list"></div>
     </section>
     <section class="panel monitor" aria-labelledby="monitor-title">
@@ -155,6 +165,18 @@
   <div id="job-bar" class="job-bar" role="status" hidden><span id="job-label"></span><progress id="job-progress" max="100"></progress><button id="cancel">取消</button></div>
   <div id="export-result" class="job-bar result" hidden><strong>成片已导出</strong><span id="output-path"></span><a id="download" download="混剪.mp4">下载 MP4 ↓</a><button id="open-output">打开文件夹</button></div>
 </main>
+<dialog id="asset-delete-dialog" aria-labelledby="asset-delete-title" aria-describedby="asset-delete-note asset-delete-safety">
+  <header class="panel-head"><h2 id="asset-delete-title">删除素材？</h2></header>
+  <div class="dialog-body">
+    <p id="asset-delete-note"></p>
+    <ul id="asset-delete-list"></ul>
+    <p class="hint" id="asset-delete-safety">原始文件和已导出的成片会保留。可在本次编辑中撤销。</p>
+    <div class="dialog-actions">
+      <button id="asset-delete-cancel" autofocus>取消</button>
+      <button id="asset-delete-confirm">确认删除</button>
+    </div>
+  </div>
+</dialog>
 <dialog id="mosaic-dialog" aria-labelledby="mosaic-copy-title">
   <header class="panel-head"><h2 id="mosaic-copy-title">复制马赛克</h2><button id="mosaic-close" aria-label="取消复制">×</button></header>
   <div class="dialog-body">

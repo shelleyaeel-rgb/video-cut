@@ -339,7 +339,8 @@ function mountEditor() {
   const {groupItems, ungroupItems, groupIndexes, moveGroup, dropItem, removeItems, captureGroupGaps, restoreGroupGaps} =
     ClipGroups.createClipGroups({videoLayout, dropOnTrack, trackOf, FPS});
   const token = document.querySelector('meta[name="session-token"]').content;
-  const assets = new Map();
+  const library = new AssetLibrary.Catalog();
+  const assets = library.assets;
   let defaultPreset;
   let timeline = {clips: [], music: []};
   let layout = videoLayout(timeline), music = musicLayout(timeline.music, layout.pictureDuration);
@@ -347,7 +348,7 @@ function mountEditor() {
   let targets = {clips: 0, music: 0};
   let playing = false, tick = 0, epoch = 0;
   let revision = 0, savedRevision = 0, saving = null, resetting = false;
-  let renderedAssetCount = -1;
+  let renderedAssets;
   let activeJob = null, renderedRevision = -1, desktop = false, closing = false;
   let focusedTrack = null, model = {}, installTargets = null;
   const processed = new Map();
@@ -465,7 +466,9 @@ function mountEditor() {
         while (savedRevision < revision) {
           const current = revision;
           saveLabel('正在保存');
-          await api('/api/project', {assets: [...assets.keys()], timeline});
+          const draft = library.saveState([...undoStack, ...redoStack]);
+          await api('/api/project', {...draft, timeline});
+          library.release(draft, [...undoStack, ...redoStack]);
           savedRevision = current;
         }
         saveLabel('草稿已保存', true);
@@ -671,7 +674,8 @@ function mountEditor() {
     revision++;
   }
   function snapshot() {
-    return {timeline: structuredClone(timeline), selected: structuredClone(selected), targets: {...targets}, focusedTrack, position};
+    return {timeline: structuredClone(timeline), selected: structuredClone(selected), targets: {...targets},
+      focusedTrack, position, removed: library.removed};
   }
   function finishChange() {
     layout = videoLayout(timeline);
@@ -701,6 +705,7 @@ function mountEditor() {
     const previous = from.pop();
     invalidate();
     timeline = previous.timeline;
+    library.removed = previous.removed;
     selected = previous.selected;
     targets = previous.targets;
     focusedTrack = previous.focusedTrack;
@@ -708,13 +713,14 @@ function mountEditor() {
     finishChange();
   }
   function renderAssets() {
-    if (renderedAssetCount === assets.size) return;
-    renderedAssetCount = assets.size;
     const list = $('assets');
+    const visible = library.visible();
+    if (visible.length === renderedAssets?.length && visible.every((asset, i) => asset === renderedAssets[i])) return;
+    renderedAssets = visible;
     list.replaceChildren();
-    $('asset-count').textContent = assets.size;
-    if (!assets.size) list.append(element('p', 'asset-empty', '已导入的文件会保存在这里。'));
-    for (const asset of assets.values()) {
+    $('asset-count').textContent = visible.length;
+    if (!visible.length) list.append(element('p', 'asset-empty', '已导入的文件会保存在这里。'));
+    for (const asset of visible) {
       const row = element('div', 'asset');
       const thumb = element('span', 'asset-thumb ' + asset.kind, asset.kind === 'video' ? '▷' : '♫');
       if (asset.thumbnail) {
@@ -728,11 +734,47 @@ function mountEditor() {
       add.title = '将 ' + asset.name + ' 再次加入轨道';
       add.setAttribute('aria-label', add.title);
       add.addEventListener('click', () => change(() => appendAsset(asset)));
+      const remove = $('asset-delete-template').content.firstElementChild.cloneNode(true);
+      remove.title = '删除素材 ' + asset.name;
+      remove.setAttribute('aria-label', remove.title);
+      remove.onclick = () => confirmAssetRemoval(asset);
       row.draggable = true;
       row.addEventListener('dragstart', event => writeDrag(event, {asset: asset.id}));
       row.title = asset.name;
-      row.append(thumb, info, add); list.append(row);
+      row.append(thumb, info, add, remove); list.append(row);
     }
+  }
+  function assetRemovalBusy() {
+    return !ready || importing || resetting || !!activeJob || closing;
+  }
+  function confirmAssetRemoval(asset) {
+    if (assetRemovalBusy()) return;
+    const items = asset ? [asset] : library.unused(timeline);
+    if (!items.length) return;
+    const {video, audio} = asset ? AssetLibrary.usage(timeline, asset.id) : {video: 0, audio: 0};
+    const used = video + audio > 0;
+    const dialog = $('asset-delete-dialog'), confirm = $('asset-delete-confirm');
+    $('asset-delete-title').textContent = !asset ? '清理未使用的素材？' : used ? '删除素材和关联片段？' : '删除素材？';
+    const counts = [];
+    if (video) counts.push(video + ' 个视频片段');
+    if (audio) counts.push(audio + (asset.kind === 'video' ? ' 个已分离的音频片段' : ' 个音频片段'));
+    $('asset-delete-note').textContent = used
+      ? '同时移除时间线上的 ' + counts.join('和 ') + '。其他片段保留原位。'
+      : asset ? '这份素材未在时间线上使用，将从当前草稿中删除。'
+      : '以下 ' + items.length + ' 份素材未在时间线上使用，将从当前草稿中删除。';
+    $('asset-delete-list').replaceChildren(...items.map(item => element('li', '', item.name)));
+    confirm.textContent = used ? '确认全部移除' : asset ? '确认删除' : '清理 ' + items.length + ' 份素材';
+    confirm.onclick = () => {
+      dialog.close();
+      if (assetRemovalBusy()) return;
+      const ids = new Set(items.map(item => item.id));
+      change(() => {
+        if (used) selected = AssetLibrary.removeReferences(timeline, ids, layout.entries, selected, selectedIndexes());
+        library.hide(ids);
+      }, !used);
+    };
+    pause();
+    dialog.showModal();
   }
   function appendAsset(asset, number, pointer, previous) {
     const track = asset.kind === 'video' ? 'clips' : 'music';
@@ -922,6 +964,11 @@ function mountEditor() {
     $('voice-track').disabled = !ready || !!activeJob || importing || resetting;
     $('install-voice-model').disabled = !!activeJob || resetting || !model.runtime_installed;
     $('add-video').disabled = $('add-audio').disabled = !ready || importing;
+    const busy = assetRemovalBusy(), unused = library.unused(timeline).length;
+    $('clean-assets').hidden = importing;
+    $('clean-assets').disabled = busy || !unused;
+    $('clean-assets').title = unused ? '清理 ' + unused + ' 份未使用的素材' : '没有未使用的素材';
+    for (const button of $('assets').querySelectorAll('.asset-delete')) button.disabled = busy;
     $('add-video-track').disabled = $('add-audio-track').disabled = !ready || resetting;
     $('undo').disabled = !undoStack.length || resetting;
     $('redo').disabled = !redoStack.length || resetting;
@@ -1248,6 +1295,7 @@ function mountEditor() {
     const payload = event.dataTransfer.getData('application/x-montage');
     if (!payload) return;
     const drag = JSON.parse(payload);
+    if (drag.asset && library.removed.has(drag.asset)) return;
     const asset = drag.asset && assets.get(drag.asset);
     if (asset ? ((asset.kind === 'video') !== (track === 'clips')) : drag.track !== track) return;
     if (!asset && !timeline[track][drag.index]) return;
@@ -1423,6 +1471,7 @@ function mountEditor() {
       await api('/api/project/reset', {});
       invalidate();
       assets.clear();
+      library.removed.clear();
       processed.clear();
       focusedTrack = null;
       installTargets = null;
@@ -1467,6 +1516,8 @@ function mountEditor() {
   window.addEventListener('dragover', event => {if (event.dataTransfer.types.includes('Files')) event.preventDefault();});
   window.addEventListener('drop', event => {if (event.dataTransfer.types.includes('Files')) event.preventDefault();});
   on('dismiss', 'click', () => {$('notice').hidden = true;});
+  on('clean-assets', 'click', () => confirmAssetRemoval());
+  on('asset-delete-cancel', 'click', () => $('asset-delete-dialog').close());
   on('play', 'click', togglePlay);
   on('scrub', 'input', () => seek(Number($('scrub').value)));
   on('monitor-stage', 'click', () => mosaicPanel.editing() ? mosaicPanel.finish() : togglePlay());
@@ -1556,7 +1607,7 @@ function mountEditor() {
     $('update-info').textContent = '应用正在退出。';
   });
   window.addEventListener('keydown', event => {
-    if ($('mosaic-dialog').open) return;
+    if ($('mosaic-dialog').open || $('asset-delete-dialog').open) return;
     if (event.key === 'Delete' && event.repeat) return;
     if (!$('settings-dialog').open && (event.key === 'Escape' || !event.target.closest('input,select,textarea')) &&
         mosaicPanel.keydown(event)) {event.preventDefault(); return;}

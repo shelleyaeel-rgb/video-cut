@@ -36,6 +36,7 @@ class App:
     def __init__(self, root=None):
         self.root = Path(root) if root is not None else ROOT
         self.project = ProjectStore(self.root / "data" / "montage")
+        self.retained_assets = set()
         self._preview_dir = None
         self.token = secrets.token_urlsafe(32)
         logs.store().add_secret(self.token)
@@ -61,6 +62,11 @@ class App:
                 'url': self.url(ident), 'thumbnail': f'/thumbnail/{ident}?token={self.token}' if thumbnail.is_file() else None}
 
     def project_view(self):
+        # A fresh server has no undo history. Wait for a real editor request
+        # so a second launcher that fails to bind never touches another session.
+        with self.lock:
+            if not self.active:
+                self.project.cleanup_removed(self.retained_assets)
         assets, timeline = self.project.load()
         view = {'assets': [self.asset_view(asset) for asset in assets], 'timeline': timeline}
         unavailable = set()
@@ -77,6 +83,17 @@ class App:
         if unavailable:
             view['unavailable_voice_keys'] = sorted(unavailable)
         return view
+
+    def save_project(self, data):
+        removed = data.get('removed_assets', [])
+        retained = data.get('retained_assets', [])
+        with self.lock:
+            self.project.save(data.get('assets'), data.get('timeline'),
+                              removed_assets=removed, retained_assets=retained)
+            self.retained_assets.difference_update(removed, data['assets'])
+            self.retained_assets.update(retained)
+            if not self.active and removed:
+                self.project.cleanup_removed(self.retained_assets)
 
     def begin_exit(self, update=False):
         with self.lock:
@@ -128,6 +145,7 @@ class App:
         for i, (ident, start, end) in enumerate(ranges):
             path = prepare_voice(assets[ident], start, end, self.project.voice_directory, ctx,
                                  low=100 * i / len(ranges), high=100 * (i + 1) / len(ranges))
+            self.project.register_voice(ident, start, end)
             results.append({'asset_id': ident, 'start': start, 'end': end, 'key': path.stem})
         return {'voice_results': results}
 
@@ -201,6 +219,7 @@ class App:
                         with self.lock:
                             job['elapsed_seconds'] = elapsed
                             self.active = None
+                            self.project.cleanup_removed(self.retained_assets)
             thread = threading.Thread(target=worker, daemon=True, name=f'task-{ident}')
             job['_thread'] = thread
             thread.start()
@@ -231,6 +250,8 @@ class App:
         if self._preview_dir and not any(thread.is_alive() for thread in threads):
             self._preview_dir.cleanup()
         remaining = sum(thread.is_alive() for thread in threads)
+        if not remaining:
+            self.project.cleanup_removed()
         logs.event('runtime', 'workers_stopped', remaining=remaining)
 
     def report_client_error(self, data):
@@ -330,7 +351,7 @@ def handler_for(app):
                 html = (RESOURCE_ROOT / 'web' / 'index.html').read_text(encoding='utf-8').replace('__SESSION_TOKEN__', app.token)
                 self.send_bytes(html.encode('utf-8'), 'text/html; charset=utf-8')
                 return
-            if parsed.path in ('/app.js', '/clip-groups.js', '/style.css',
+            if parsed.path in ('/app.js', '/clip-groups.js', '/asset-library.js', '/style.css',
                                '/mosaic.js', '/mosaic.css', '/mosaic-panel.js', '/mosaic-panel.css'):
                 file = RESOURCE_ROOT / 'web' / parsed.path[1:]
                 self.send_bytes(file.read_bytes(), 'text/javascript; charset=utf-8' if file.suffix == '.js' else 'text/css; charset=utf-8')
@@ -442,13 +463,14 @@ def handler_for(app):
                 raise ValueError('请求格式无效。')
             self.inputs = diagnostic_inputs(data)
             if route == '/api/project':
-                app.project.save(data.get('assets'), data.get('timeline'))
+                app.save_project(data)
                 self.json({'ok': True})
             elif route == '/api/project/reset':
                 with app.lock:
                     if app.active:
                         raise ValueError('请先结束当前任务，再新建草稿。')
                     app.project.reset()
+                    app.retained_assets.clear()
                 self.json({'ok': True})
             elif route in ('/api/export', '/api/preview', '/api/voice'):
                 self.json(app.start(route.split('/')[-1], data), 202)
